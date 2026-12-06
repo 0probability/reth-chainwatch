@@ -261,6 +261,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             nat,
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             required_block_hashes,
         } = config;
 
@@ -318,6 +319,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             extra_protocols,
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             network_mode.is_stake(),
         );
 

@@ -1423,6 +1423,7 @@ mod tests {
             tokio::task::spawn(start_pending_incoming_session(
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
+                false,
                 disconnect_rx,
                 session_id,
                 stream,

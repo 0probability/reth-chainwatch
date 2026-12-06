@@ -159,6 +159,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
+            false,
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -216,6 +217,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
         start_pending_outbound_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
+            false,
             disconnect_rx,
             events_tx,
             SessionId(0),
@@ -257,6 +259,7 @@ async fn matching_identity_establishes_session() {
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
+            false,
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -339,6 +342,7 @@ async fn extra_protocol_waits_for_status_handshake() {
             start_pending_incoming_session::<EthNetworkPrimitives>(
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
+                false,
                 disconnect_rx,
                 SessionId(0),
                 incoming,
@@ -426,6 +430,7 @@ fn session_manager() -> SessionManager<EthNetworkPrimitives> {
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
         false,
+        false,
     )
 }
 
@@ -510,6 +515,7 @@ async fn cancellation_interrupts_stalled_ecies() {
     let mut auth = Box::pin(authenticate::<EthNetworkPrimitives>(
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
+        false,
         disconnect_rx,
         events,
         stream,

@@ -131,6 +131,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     handshake: Arc<dyn EthRlpxHandshake>,
     /// Maximum allowed ETH message size for post-handshake ETH/Snap streams.
     eth_max_message_size: usize,
+    /// Discard full `Transactions` broadcasts before transaction decoding.
+    discard_full_transactions: bool,
     /// Shared local range information that gets propagated to active sessions.
     /// This represents the range of blocks that this node can serve to other peers.
     local_range_info: BlockRangeInfo,
@@ -154,6 +156,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         extra_protocols: RlpxSubProtocols,
         handshake: Arc<dyn EthRlpxHandshake>,
         eth_max_message_size: usize,
+        discard_full_transactions: bool,
         reject_block_announcements: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
@@ -191,6 +194,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             metrics: Default::default(),
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             local_range_info,
             reject_block_announcements,
         }
@@ -323,6 +327,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             start_pending_incoming_session(
                 self.handshake.clone(),
                 self.eth_max_message_size,
+                self.discard_full_transactions,
                 disconnect_rx,
                 session_id,
                 stream,
@@ -377,6 +382,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             start_pending_outbound_session(
                 self.handshake.clone(),
                 self.eth_max_message_size,
+                self.discard_full_transactions,
                 disconnect_rx,
                 pending_events,
                 session_id,
@@ -1032,6 +1038,7 @@ pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
 pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
+    discard_full_transactions: bool,
     disconnect_rx: oneshot::Receiver<()>,
     session_id: SessionId,
     stream: TcpStream,
@@ -1046,6 +1053,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
     authenticate(
         handshake,
         eth_max_message_size,
+        discard_full_transactions,
         disconnect_rx,
         events,
         stream,
@@ -1067,6 +1075,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
 async fn start_pending_outbound_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
+    discard_full_transactions: bool,
     mut disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     session_id: SessionId,
@@ -1112,6 +1121,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     authenticate(
         handshake,
         eth_max_message_size,
+        discard_full_transactions,
         disconnect_rx,
         events,
         stream,
@@ -1132,6 +1142,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
 async fn authenticate<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
+    discard_full_transactions: bool,
     disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     stream: TcpStream,
@@ -1163,6 +1174,7 @@ async fn authenticate<N: NetworkPrimitives>(
         authenticate_stream(
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             unauthed,
             session_id,
             remote_addr,
@@ -1219,6 +1231,7 @@ async fn get_ecies_stream<Io: AsyncRead + AsyncWrite + Unpin>(
 async fn authenticate_stream<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
+    discard_full_transactions: bool,
     stream: UnauthedP2PStream<ECIESStream<TcpStream>>,
     session_id: SessionId,
     remote_addr: SocketAddr,
@@ -1318,8 +1331,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             .await
         {
             Ok(their_status) => {
-                let eth_stream =
+                let mut eth_stream =
                     EthStream::with_max_message_size(eth_version, p2p_stream, eth_max_message_size);
+                eth_stream.set_discard_full_transactions(discard_full_transactions);
                 (eth_stream.into(), their_status)
             }
             Err(err) => {
@@ -1384,7 +1398,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 .expect("remaining handler capability was negotiated");
         }
 
-        let (multiplex_stream, their_status) = match multiplex_stream
+        let (mut multiplex_stream, their_status) = match multiplex_stream
             .into_eth_satellite_stream(status, fork_filter, handshake, eth_max_message_size)
             .await
         {
@@ -1399,6 +1413,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             }
         };
         protocol_start.send_replace(true);
+        multiplex_stream
+            .primary_mut()
+            .set_discard_full_transactions(discard_full_transactions);
 
         (multiplex_stream.into(), their_status)
     };

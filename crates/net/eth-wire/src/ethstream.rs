@@ -112,6 +112,9 @@ pub struct EthStreamInner<N> {
     /// When true, `NewBlock` (0x07) and `NewBlockHashes` (0x01) messages are rejected before RLP
     /// decoding to avoid any memory impact for non-PoW networks.
     reject_block_announcements: bool,
+    /// When true, full `Transactions` (0x02) broadcasts are discarded after only validating
+    /// their outer RLP list boundary. Transaction items are never decoded.
+    discard_full_transactions: bool,
     /// Responses the remote owes for requests encoded by [`Self::encode_message`], keyed by
     /// request id.
     ///
@@ -137,6 +140,7 @@ where
             version,
             max_message_size,
             reject_block_announcements: false,
+            discard_full_transactions: false,
             pending_responses: BTreeMap::new(),
             _pd: std::marker::PhantomData,
         }
@@ -154,12 +158,31 @@ where
         self.reject_block_announcements = reject;
     }
 
+    /// Sets whether to discard full `Transactions` broadcasts before transaction decoding.
+    pub const fn set_discard_full_transactions(&mut self, discard: bool) {
+        self.discard_full_transactions = discard;
+    }
+
     /// Decodes incoming bytes into an [`EthMessage`].
     ///
     /// A response is only decoded if it answers a request sent through [`Self::encode_message`]
     /// and carries at most as many items as that request asked for, see
     /// [`EthStreamError::UnsolicitedResponse`] and [`EthStreamError::ResponseExceedsRequest`].
     pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
+        match self.decode_message_optional(bytes)? {
+            Some(message) => Ok(message),
+            None => Err(EthStreamError::UnsupportedMessage {
+                message_id: EthMessageID::Transactions.to_u8(),
+            }),
+        }
+    }
+
+    /// Decodes incoming bytes, returning `None` when a full `Transactions` broadcast was
+    /// intentionally discarded before transaction decoding.
+    pub fn decode_message_optional(
+        &mut self,
+        bytes: BytesMut,
+    ) -> Result<Option<EthMessage<N>>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
         }
@@ -169,6 +192,15 @@ where
             (id == EthMessageID::NewBlock.to_u8() || id == EthMessageID::NewBlockHashes.to_u8())
         {
             return Err(EthStreamError::UnsupportedMessage { message_id: id });
+        }
+
+        if self.discard_full_transactions &&
+            bytes.first() == Some(&EthMessageID::Transactions.to_u8())
+        {
+            validate_discarded_transactions_payload(&bytes[1..])?;
+            #[cfg(test)]
+            DISCARDED_TRANSACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
         }
 
         self.take_pending_response(&bytes)?;
@@ -198,7 +230,7 @@ where
             return Err(EthStreamError::EthHandshakeError(EthHandshakeError::StatusNotInHandshake));
         }
 
-        Ok(msg.message)
+        Ok(Some(msg.message))
     }
 
     /// Encodes an [`EthMessage`] to bytes.
@@ -307,6 +339,11 @@ impl<S, N: NetworkPrimitives> EthStream<S, N> {
         self.eth.set_reject_block_announcements(reject);
     }
 
+    /// Sets whether to discard full `Transactions` broadcasts before transaction decoding.
+    pub const fn set_discard_full_transactions(&mut self, discard: bool) {
+        self.eth.set_discard_full_transactions(discard);
+    }
+
     /// Returns the underlying stream.
     #[inline]
     pub const fn inner(&self) -> &S {
@@ -360,14 +397,25 @@ where
     type Item = Result<EthMessage<N>, EthStreamError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.project();
-        let res = ready!(this.inner.poll_next(cx));
+        let mut this = self.project();
 
-        match res {
-            Some(Ok(bytes)) => Poll::Ready(Some(this.eth.decode_message(bytes))),
-            Some(Err(err)) => Poll::Ready(Some(Err(err.into()))),
-            None => Poll::Ready(None),
+        // A peer can send a long run of full transaction broadcasts. Bound how many are skipped
+        // per poll so this stream cannot monopolize the session task.
+        for _ in 0..MAX_DISCARDED_TRANSACTIONS_PER_POLL {
+            let res = ready!(this.inner.as_mut().poll_next(cx));
+            match res {
+                Some(Ok(bytes)) => match this.eth.decode_message_optional(bytes) {
+                    Ok(Some(message)) => return Poll::Ready(Some(Ok(message))),
+                    Ok(None) => {}
+                    Err(err) => return Poll::Ready(Some(Err(err))),
+                },
+                Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
+                None => return Poll::Ready(None),
+            }
         }
+
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -423,6 +471,30 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<(), EthStreamError>> + Send + '_>> {
         Box::pin(async move { self.inner.disconnect(reason).await.map_err(Into::into) })
     }
+}
+
+#[cfg(test)]
+static DISCARDED_TRANSACTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Maximum number of full transaction broadcasts skipped in one `EthStream` poll.
+pub(crate) const MAX_DISCARDED_TRANSACTIONS_PER_POLL: usize = 8;
+
+/// Validates only the outer RLP list boundary of a discarded `Transactions` payload.
+fn validate_discarded_transactions_payload(payload: &[u8]) -> Result<(), EthStreamError> {
+    let mut buf = payload;
+    let header = Header::decode(&mut buf).map_err(MessageError::from)?;
+    if !header.list {
+        return Err(EthStreamError::InvalidMessage(MessageError::Other(
+            "discarded Transactions payload is not an RLP list".into(),
+        )));
+    }
+    if buf.len() != header.payload_length {
+        return Err(EthStreamError::InvalidMessage(MessageError::Other(
+            "discarded Transactions payload has trailing or missing bytes".into(),
+        )));
+    }
+    Ok(())
 }
 
 /// The response the remote owes for a request sent on an [`EthStreamInner`].
@@ -515,18 +587,21 @@ pub(crate) fn list_exceeds_items(buf: &mut &[u8], max_items: usize) -> alloy_rlp
 
 #[cfg(test)]
 mod tests {
-    use super::{EthStreamInner, UnauthedEthStream};
+    use super::{
+        EthStreamInner, UnauthedEthStream, DISCARDED_TRANSACTIONS,
+        MAX_DISCARDED_TRANSACTIONS_PER_POLL,
+    };
     use crate::{
         broadcast::BlockHashNumber,
         errors::{EthHandshakeError, EthStreamError},
         ethstream::RawCapabilityMessage,
         hello::DEFAULT_TCP_PORT,
-        message::RequestPair,
+        message::{RequestPair, MAX_MESSAGE_SIZE},
         p2pstream::UnauthedP2PStream,
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts70,
-        HelloMessageWithProtocols, PassthroughCodec, ProtocolMessage, ProtocolVersion, Receipts70,
-        Status, StatusMessage,
+        HelloMessageWithProtocols, NewPooledTransactionHashes68, PassthroughCodec,
+        ProtocolMessage, ProtocolVersion, Receipts70, Status, StatusMessage,
     };
     use alloy_chains::NamedChain;
     use alloy_primitives::{
@@ -534,7 +609,9 @@ mod tests {
         B128, B256, U256,
     };
     use alloy_rlp::Decodable;
-    use futures::{SinkExt, StreamExt};
+    use futures::{task::noop_waker_ref, SinkExt, Stream, StreamExt};
+    use std::pin::Pin;
+    use std::task::Context;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire_types::{EthNetworkPrimitives, UnifiedStatus};
     use reth_ethereum_forks::{ForkFilter, Head};
@@ -1166,4 +1243,95 @@ mod tests {
             ));
         }
     }
+    fn transactions_frame(payload: &[u8]) -> BytesMut {
+        let mut frame = vec![EthMessageID::Transactions.to_u8()];
+        frame.extend_from_slice(payload);
+        BytesMut::from(frame.as_slice())
+    }
+
+    fn nph_frame() -> BytesMut {
+        encode(EthMessage::NewPooledTransactionHashes68(NewPooledTransactionHashes68 {
+            types: vec![2],
+            sizes: vec![100],
+            hashes: vec![B256::repeat_byte(1)],
+        }))
+    }
+
+    #[test]
+    fn full_transactions_are_discarded_before_item_decode() {
+        let before = DISCARDED_TRANSACTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+        eth.set_discard_full_transactions(true);
+
+        // The outer list is valid, but the item is not a valid transaction. If item decoding
+        // happened this would fail instead of being skipped.
+        assert!(eth.decode_message_optional(transactions_frame(&[0xc1, 0x01])).unwrap().is_none());
+        assert!(DISCARDED_TRANSACTIONS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn discarded_transactions_preserve_nph_for_eth69_70_71() {
+        for version in [EthVersion::Eth69, EthVersion::Eth70, EthVersion::Eth71] {
+            let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(version);
+            eth.set_discard_full_transactions(true);
+            assert!(eth.decode_message_optional(transactions_frame(&[0xc0])).unwrap().is_none());
+            assert!(matches!(
+                eth.decode_message_optional(nph_frame()).unwrap(),
+                Some(EthMessage::NewPooledTransactionHashes68(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn discarded_transactions_validate_outer_framing_and_size() {
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
+        eth.set_discard_full_transactions(true);
+
+        assert!(matches!(
+            eth.decode_message_optional(transactions_frame(&[0x01])).unwrap_err(),
+            EthStreamError::InvalidMessage(_)
+        ));
+        assert!(matches!(
+            eth.decode_message_optional(transactions_frame(&[0xc2, 0x01])).unwrap_err(),
+            EthStreamError::InvalidMessage(_)
+        ));
+        assert!(matches!(
+            eth.decode_message_optional(transactions_frame(&[0xc0, 0x00])).unwrap_err(),
+            EthStreamError::InvalidMessage(_)
+        ));
+
+        let mut small = EthStreamInner::<EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth71,
+            3,
+        );
+        small.set_discard_full_transactions(true);
+        let oversized = vec![EthMessageID::Transactions.to_u8(); 4];
+        assert!(matches!(
+            small.decode_message_optional(BytesMut::from(oversized.as_slice())).unwrap_err(),
+            EthStreamError::MessageTooBig(4)
+        ));
+    }
+
+    #[test]
+    fn discarded_transaction_skip_budget_is_bounded_and_continues() {
+        let mut frames = vec![transactions_frame(&[0xc0]); MAX_DISCARDED_TRANSACTIONS_PER_POLL];
+        frames.push(nph_frame());
+
+        let inner = futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>));
+        let mut eth = EthStream::<_, EthNetworkPrimitives>::with_max_message_size(
+            EthVersion::Eth71,
+            inner,
+            MAX_MESSAGE_SIZE,
+        );
+        eth.set_discard_full_transactions(true);
+
+        let waker = noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        assert!(Pin::new(&mut eth).poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            Pin::new(&mut eth).poll_next(&mut cx),
+            std::task::Poll::Ready(Some(Ok(EthMessage::NewPooledTransactionHashes68(_))))
+        ));
+    }
+
 }

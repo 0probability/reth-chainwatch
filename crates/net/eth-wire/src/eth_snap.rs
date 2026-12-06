@@ -786,4 +786,33 @@ mod tests {
             }
         ));
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snap_get_storage_ranges_id_02_is_not_discarded() {
+        let (mut client, mut server) = eth_snap_pair().await;
+
+        // SNAP GetStorageRanges is message id 0x02, the same numeric id as ETH Transactions.
+        // EthSnapStream must route it through the SNAP decoder, never through the ETH filter.
+        server
+            .send(EthSnapMessage::Snap(SnapProtocolMessage::GetStorageRanges(
+                GetStorageRangesMessage {
+                    request_id: 7,
+                    root_hash: B256::ZERO,
+                    account_hashes: vec![B256::ZERO],
+                    starting_hash: B256::ZERO.into(),
+                    limit_hash: B256::repeat_byte(0xff).into(),
+                    response_bytes: u64::MAX,
+                },
+            )))
+            .await
+            .unwrap();
+
+        match client.next().await.unwrap().unwrap() {
+            EthSnapMessage::Snap(SnapProtocolMessage::GetStorageRanges(request)) => {
+                assert_eq!(request.request_id, 7);
+                assert_eq!(request.account_hashes, vec![B256::ZERO]);
+            }
+            other => panic!("expected SNAP GetStorageRanges, got {other:?}"),
+        }
+    }
+
 }

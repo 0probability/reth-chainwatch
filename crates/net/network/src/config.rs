@@ -103,6 +103,8 @@ pub struct NetworkConfig<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     pub handshake: Arc<dyn EthRlpxHandshake>,
     /// Maximum allowed ETH message size for post-handshake ETH/Snap streams.
     pub eth_max_message_size: usize,
+    /// When true, full `Transactions` broadcasts are discarded before transaction decoding.
+    pub discard_full_transactions: bool,
     /// List of block number-hash pairs to check for required blocks.
     /// If non-empty, peers that don't have these blocks will be filtered out.
     pub required_block_hashes: Vec<BlockNumHash>,
@@ -230,6 +232,8 @@ pub struct NetworkConfigBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
     handshake: Arc<dyn EthRlpxHandshake>,
     /// Maximum allowed ETH message size for post-handshake ETH/Snap streams.
     eth_max_message_size: usize,
+    /// When true, full `Transactions` broadcasts are discarded before transaction decoding.
+    discard_full_transactions: bool,
     /// List of block hashes to check for required blocks.
     required_block_hashes: Vec<BlockNumHash>,
     /// Optional network id
@@ -277,6 +281,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             nat: None,
             handshake: Arc::new(EthHandshake::default()),
             eth_max_message_size: MAX_MESSAGE_SIZE,
+            discard_full_transactions: false,
             required_block_hashes: Vec::new(),
             network_id: None,
             snap_enabled: false,
@@ -625,6 +630,21 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
         self
     }
 
+    /// Discards full `Transactions` broadcasts before transaction decoding.
+    pub const fn discard_full_transactions(mut self, discard: bool) -> Self {
+        self.discard_full_transactions = discard;
+        self
+    }
+
+    /// Enables the secure Chainwatch P2P sensor profile.
+    ///
+    /// Production Chainwatch adapters must use this profile. It currently enforces pre-decode
+    /// rejection of full `Transactions` broadcasts; future security flags belong here.
+    pub const fn chainwatch_p2p_security(mut self) -> Self {
+        self.discard_full_transactions = true;
+        self
+    }
+
     /// Set the optional network id.
     pub const fn network_id(mut self, network_id: Option<u64>) -> Self {
         self.network_id = network_id;
@@ -664,6 +684,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             nat,
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             required_block_hashes,
             network_id,
             snap_enabled,
@@ -761,6 +782,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             nat,
             handshake,
             eth_max_message_size,
+            discard_full_transactions,
             required_block_hashes,
         }
     }
@@ -807,6 +829,12 @@ mod tests {
     fn builder() -> NetworkConfigBuilder {
         let secret_key = SecretKey::new(&mut rand::rng());
         NetworkConfigBuilder::new(secret_key, Runtime::test())
+    }
+
+    #[test]
+    fn test_chainwatch_security_discards_full_transactions() {
+        let config = builder().chainwatch_p2p_security().build(NoopProvider::default());
+        assert!(config.discard_full_transactions);
     }
 
     #[test]
