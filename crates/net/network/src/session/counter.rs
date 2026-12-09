@@ -75,6 +75,11 @@ impl SessionCounter {
         Self::ensure(self.pending_outbound, self.limits.max_pending_outbound)
     }
 
+    /// Returns the number of pending outbound sessions.
+    pub(crate) const fn pending_outbound(&self) -> u32 {
+        self.pending_outbound
+    }
+
     pub(crate) const fn ensure_pending_inbound(&self) -> Result<(), ExceedsSessionLimit> {
         Self::ensure(self.pending_inbound, self.limits.max_pending_inbound)
     }

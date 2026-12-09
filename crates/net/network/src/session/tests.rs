@@ -98,6 +98,18 @@ fn new_peer() -> (SecretKey, PeerId) {
     (key, pk2id(&pk))
 }
 
+fn test_authorizer_impl() -> Arc<crate::test_utils::TestDialAuthorizer> {
+    Arc::new(crate::test_utils::TestDialAuthorizer::new(DialContext::default()))
+}
+
+fn test_authorizer() -> Arc<dyn DialAuthorizer> {
+    test_authorizer_impl()
+}
+
+fn test_permit(remote_addr: SocketAddr, peer_id: PeerId) -> DialPermit {
+    test_authorizer_impl().mint_permit(peer_id, remote_addr)
+}
+
 fn status() -> UnifiedStatus {
     StatusBuilder::default().build()
 }
@@ -221,8 +233,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
             disconnect_rx,
             events_tx,
             SessionId(0),
-            remote_addr,
-            remote_id,
+            test_permit(remote_addr, remote_id),
             local_key,
             HelloMessageWithProtocols::builder(local_id).build(),
             status(),
@@ -418,6 +429,12 @@ async fn extra_protocol_waits_for_status_handshake() {
 }
 
 fn session_manager() -> SessionManager<EthNetworkPrimitives> {
+    session_manager_with(test_authorizer())
+}
+
+fn session_manager_with(
+    dial_authorizer: Arc<dyn DialAuthorizer>,
+) -> SessionManager<EthNetworkPrimitives> {
     let (key, id) = new_peer();
     SessionManager::new(
         key,
@@ -430,6 +447,7 @@ fn session_manager() -> SessionManager<EthNetworkPrimitives> {
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
         false,
+        dial_authorizer,
         false,
     )
 }
@@ -446,6 +464,7 @@ async fn canceled_dial_events_do_not_reach_replacement_sessions() {
         PendingSessionHandle {
             disconnect_tx: Some(disconnect_tx),
             direction: Direction::Outgoing(peer_id),
+            generation: None,
         },
     );
     sessions.counter.inc_pending_outbound();
@@ -460,6 +479,7 @@ async fn canceled_dial_events_do_not_reach_replacement_sessions() {
         PendingSessionHandle {
             disconnect_tx: Some(disconnect_tx),
             direction: Direction::Outgoing(peer_id),
+            generation: None,
         },
     );
     sessions.counter.inc_pending_outbound();
@@ -527,6 +547,7 @@ async fn cancellation_interrupts_stalled_ecies() {
         status(),
         fork_filter(),
         RlpxSubProtocolHandlers::default(),
+        None,
     ));
     assert!(futures::poll!(auth.as_mut()).is_pending());
     disconnect_tx.send(()).unwrap();
@@ -539,10 +560,20 @@ async fn cancellation_interrupts_stalled_ecies() {
 
 async fn pending_connection_pair(
 ) -> (SessionManager<EthNetworkPrimitives>, SessionManager<EthNetworkPrimitives>) {
+    pending_connection_pair_with(test_authorizer_impl()).await
+}
+
+async fn pending_connection_pair_with(
+    authorizer: Arc<crate::test_utils::TestDialAuthorizer>,
+) -> (SessionManager<EthNetworkPrimitives>, SessionManager<EthNetworkPrimitives>) {
     let mut incoming = session_manager();
-    let mut outgoing = session_manager();
+    let mut outgoing = session_manager_with(authorizer.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    outgoing.dial_outbound(listener.local_addr().unwrap(), incoming.hello_message.id);
+    let permit = authorizer.mint_permit(
+        incoming.hello_message.id,
+        listener.local_addr().unwrap(),
+    );
+    outgoing.dial_outbound(permit);
     let (stream, addr) =
         tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
     incoming.on_incoming(stream, addr).unwrap();
@@ -573,7 +604,11 @@ async fn canceled_completed_dial_sends_disconnect() {
     let (tx, _rx) = oneshot::channel();
     outgoing.pending_sessions.insert(
         replacement,
-        PendingSessionHandle { disconnect_tx: Some(tx), direction: Direction::Outgoing(peer_id) },
+        PendingSessionHandle {
+            disconnect_tx: Some(tx),
+            direction: Direction::Outgoing(peer_id),
+            generation: None,
+        },
     );
     outgoing.counter.inc_pending_outbound();
     outgoing.pending_sessions_tx.send(event).await.unwrap();
@@ -600,6 +635,7 @@ async fn inbound_capacity_rejection_preserves_outbound_attempt() {
             PendingSessionHandle {
                 disconnect_tx: Some(tx),
                 direction: Direction::Outgoing(peer_id),
+                generation: None,
             },
         );
         incoming.counter.inc_pending_outbound();
@@ -644,4 +680,321 @@ async fn inbound_capacity_rejection_preserves_outbound_attempt() {
             assert!(matches!(error, P2PStreamError::Disconnected(DisconnectReason::TooManyPeers)));
         }
     }
+}
+
+#[tokio::test]
+async fn pending_outbound_dials_are_capped_at_16() {
+    let mut sessions = session_manager();
+    for index in 0..16u16 {
+        let (_, peer_id) = new_peer();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 30_000 + index));
+        assert!(sessions.try_dial_outbound(test_permit(addr, peer_id)).is_ok());
+    }
+    let (_, peer_id) = new_peer();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 30_100));
+    assert!(sessions.try_dial_outbound(test_permit(addr, peer_id)).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn established_outbound_session_reports_dial_context() {
+    let (mut incoming, mut outgoing) = pending_connection_pair().await;
+    let mut cx = Context::from_waker(Waker::noop());
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Poll::Ready(SessionEvent::SessionEstablished { dial_context, .. }) =
+                outgoing.poll(&mut cx, |_| None)
+            {
+                return dial_context
+            }
+            let _ = incoming.poll(&mut cx, |_| None);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(event.is_some());
+}
+
+
+fn gate_context(generation: u64) -> reth_network_api::DialContext {
+    reth_network_api::DialContext { generation, ..Default::default() }
+}
+
+async fn run_gate(
+    gate_authorizer: Arc<crate::test_utils::TestDialAuthorizer>,
+    peer: PeerId,
+    _context: reth_network_api::DialContext,
+    ttl: Duration,
+) -> (
+    TcpListener,
+    mpsc::Receiver<PendingSessionEvent<EthNetworkPrimitives>>,
+    oneshot::Sender<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (events_tx, events_rx) = mpsc::channel(1);
+    let (disconnect_tx, disconnect_rx) = oneshot::channel();
+    let permit = gate_authorizer.mint_permit_with_ttl(peer, addr, ttl);
+    tokio::spawn(start_pending_outbound_session::<EthNetworkPrimitives>(
+        Arc::new(EthHandshake::default()),
+        MAX_MESSAGE_SIZE,
+        false,
+        disconnect_rx,
+        events_tx,
+        SessionId(0),
+        permit,
+        SecretKey::new(&mut rand::rng()),
+        HelloMessageWithProtocols::builder(PeerId::random()).build(),
+        status(),
+        fork_filter(),
+        RlpxSubProtocolHandlers::default(),
+    ));
+    (listener, events_rx, disconnect_tx)
+}
+
+#[tokio::test]
+async fn final_gate_rejects_invalid_context_without_tcp_connect() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let (listener, mut events, _disconnect_tx) =
+        run_gate(authorizer.clone(), PeerId::random(), gate_context(1), Duration::from_secs(60))
+            .await;
+    authorizer.set_context(gate_context(2));
+
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        event,
+        PendingSessionEvent::Disconnected {
+            error: Some(PendingSessionHandshakeError::DialAuthorization(
+                DialAuthorizationError::ContextRejected
+            )),
+            ..
+        }
+    ));
+    let mut accept = Box::pin(listener.accept());
+    assert!(futures::poll!(accept.as_mut()).is_pending());
+}
+
+#[tokio::test]
+async fn final_gate_rejects_expired_permit_without_tcp_connect() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let (listener, mut events, _disconnect_tx) =
+        run_gate(authorizer, PeerId::random(), gate_context(1), Duration::ZERO).await;
+    let event = tokio::time::timeout(Duration::from_secs(1), events.recv()).await.unwrap().unwrap();
+    assert!(matches!(
+        event,
+        PendingSessionEvent::Disconnected {
+            error: Some(PendingSessionHandshakeError::DialAuthorization(
+                DialAuthorizationError::Expired
+            )),
+            ..
+        }
+    ));
+    let mut accept = Box::pin(listener.accept());
+    assert!(futures::poll!(accept.as_mut()).is_pending());
+}
+
+#[tokio::test]
+async fn final_gate_accepts_valid_permit_and_connects() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let (listener, mut events, _disconnect_tx) = run_gate(
+        authorizer,
+        PeerId::random(),
+        gate_context(1),
+        Duration::from_secs(60),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("valid permit must initiate TCP")
+        .expect("listener accept");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), events.recv()).await,
+        Ok(Some(PendingSessionEvent::EciesAuthError { .. } | PendingSessionEvent::Disconnected { .. }))
+    ));
+}
+
+#[tokio::test]
+async fn revoking_pending_generation_releases_counter() {
+    let mut sessions = session_manager();
+    let (_, peer_id) = new_peer();
+    let addr: SocketAddr = "127.0.0.1:30999".parse().unwrap();
+    let authorizer =
+        Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(7)));
+    let permit = authorizer.mint_permit(peer_id, addr);
+    sessions.try_dial_outbound(permit).unwrap();
+    assert_eq!(sessions.counter.pending_outbound(), 1);
+    sessions.revoke_dial_generation(7);
+    assert_eq!(sessions.counter.pending_outbound(), 0);
+    assert!(sessions.pending_sessions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_handshake_revalidation_disconnects_invalidated_context() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let mut incoming = session_manager();
+    let mut outgoing = session_manager_with(authorizer.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let permit = authorizer.mint_permit(incoming.hello_message.id, addr);
+    outgoing.dial_outbound(permit);
+    let (stream, remote_addr) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..100 {
+        if authorizer.consumed() == 1 {
+            break
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(authorizer.consumed(), 1, "final gate must consume the permit first");
+
+    authorizer.set_context(gate_context(2));
+    incoming.on_incoming(stream, remote_addr).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let incoming_event = incoming.poll(&mut Context::from_waker(Waker::noop()), |_| None);
+            let outgoing_event = outgoing.poll(&mut Context::from_waker(Waker::noop()), |_| None);
+            if let Poll::Ready(event) = outgoing_event {
+                return event
+            }
+            let _ = incoming_event;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        event,
+        SessionEvent::OutgoingPendingSessionClosed {
+            error: Some(PendingSessionHandshakeError::DialAuthorization(
+                DialAuthorizationError::ContextRejected
+            )),
+            ..
+        }
+    ));
+    assert!(outgoing.active_sessions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_handshake_revalidation_disconnects_revoked_generation_in_handshake() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let mut incoming = session_manager();
+    let mut outgoing = session_manager_with(authorizer.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let permit = authorizer.mint_permit(incoming.hello_message.id, addr);
+    outgoing.dial_outbound(permit);
+    let (stream, remote_addr) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..100 {
+        if authorizer.consumed() == 1 {
+            break
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(authorizer.consumed(), 1, "final gate must consume the permit first");
+
+    // Revocation is observable through the same high-water mark.
+    authorizer.revoke_generation(1);
+    incoming.on_incoming(stream, remote_addr).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let incoming_event = incoming.poll(&mut Context::from_waker(Waker::noop()), |_| None);
+            let outgoing_event = outgoing.poll(&mut Context::from_waker(Waker::noop()), |_| None);
+            if let Poll::Ready(event) = outgoing_event {
+                return event
+            }
+            let _ = incoming_event;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        event,
+        SessionEvent::OutgoingPendingSessionClosed {
+            error: Some(PendingSessionHandshakeError::DialAuthorization(
+                DialAuthorizationError::ContextRejected
+            )),
+            ..
+        }
+    ));
+    assert!(outgoing.active_sessions.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_generation_disconnects_active_outbound_session() {
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(1)));
+    let (mut incoming, mut outgoing) = pending_connection_pair_with(authorizer).await;
+    let mut cx = Context::from_waker(Waker::noop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Poll::Ready(SessionEvent::SessionEstablished { .. }) =
+                outgoing.poll(&mut cx, |_| None)
+            {
+                break
+            }
+            let _ = incoming.poll(&mut cx, |_| None);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    outgoing.revoke_dial_generation(1);
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Poll::Ready(event) = outgoing.poll(&mut cx, |_| None) {
+                return event
+            }
+            let _ = incoming.poll(&mut cx, |_| None);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(event, SessionEvent::Disconnected { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_generation_cancels_active_session_at_or_below_mark() {
+    // A session authorized at generation 4 is disconnected when generation 5 is revoked:
+    // revocation is a high-water mark.
+    let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(gate_context(4)));
+    let (mut incoming, mut outgoing) = pending_connection_pair_with(authorizer).await;
+    let mut cx = Context::from_waker(Waker::noop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Poll::Ready(SessionEvent::SessionEstablished { .. }) =
+                outgoing.poll(&mut cx, |_| None)
+            {
+                break
+            }
+            let _ = incoming.poll(&mut cx, |_| None);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    outgoing.revoke_dial_generation(5);
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Poll::Ready(event) = outgoing.poll(&mut cx, |_| None) {
+                return event
+            }
+            let _ = incoming.poll(&mut cx, |_| None);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(event, SessionEvent::Disconnected { .. }));
 }

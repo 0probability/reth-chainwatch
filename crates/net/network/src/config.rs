@@ -1,6 +1,7 @@
 //! Network config support
 
 use crate::{
+    dial_authorizer::{DialAuthorizer, PermissiveDialAuthorizer},
     error::NetworkError,
     import::{BlockImport, ProofOfStakeBlockImport},
     transactions::TransactionsManagerConfig,
@@ -105,6 +106,10 @@ pub struct NetworkConfig<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     pub eth_max_message_size: usize,
     /// When true, full `Transactions` broadcasts are discarded before transaction decoding.
     pub discard_full_transactions: bool,
+    /// The single authorizer installed for all outbound dials.
+    pub dial_authorizer: Arc<dyn DialAuthorizer>,
+    /// When true, the Chainwatch secure profile is active and the authorizer must be restrictive.
+    pub secure_dial_authorizer: bool,
     /// List of block number-hash pairs to check for required blocks.
     /// If non-empty, peers that don't have these blocks will be filtered out.
     pub required_block_hashes: Vec<BlockNumHash>,
@@ -234,6 +239,10 @@ pub struct NetworkConfigBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
     eth_max_message_size: usize,
     /// When true, full `Transactions` broadcasts are discarded before transaction decoding.
     discard_full_transactions: bool,
+    /// The single authorizer installed for all outbound dials.
+    dial_authorizer: Arc<dyn DialAuthorizer>,
+    /// When true, the Chainwatch secure profile is active and the authorizer must be restrictive.
+    secure_dial_authorizer: bool,
     /// List of block hashes to check for required blocks.
     required_block_hashes: Vec<BlockNumHash>,
     /// Optional network id
@@ -282,6 +291,8 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake: Arc::new(EthHandshake::default()),
             eth_max_message_size: MAX_MESSAGE_SIZE,
             discard_full_transactions: false,
+            dial_authorizer: Arc::new(PermissiveDialAuthorizer),
+            secure_dial_authorizer: false,
             required_block_hashes: Vec::new(),
             network_id: None,
             snap_enabled: false,
@@ -638,10 +649,23 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
 
     /// Enables the secure Chainwatch P2P sensor profile.
     ///
-    /// Production Chainwatch adapters must use this profile. It currently enforces pre-decode
-    /// rejection of full `Transactions` broadcasts; future security flags belong here.
-    pub const fn chainwatch_p2p_security(mut self) -> Self {
+    /// Production Chainwatch adapters must use this profile. It enforces pre-decode rejection of
+    /// full `Transactions` broadcasts and installs the given outbound dial authorizer. The
+    /// authorizer is a required argument: secure mode has no permissive fallback, and building
+    /// with [`PermissiveDialAuthorizer`] is rejected by [`NetworkConfigBuilder::build`].
+    pub fn chainwatch_p2p_security(mut self, authorizer: Arc<dyn DialAuthorizer>) -> Self {
         self.discard_full_transactions = true;
+        self.secure_dial_authorizer = true;
+        self.dial_authorizer = authorizer;
+        self
+    }
+
+    /// Installs the single outbound dial authorizer for this network.
+    ///
+    /// This must be set before the [`NetworkManager`] is constructed. There is no runtime setter or
+    /// replacement API.
+    pub fn dial_authorizer(mut self, authorizer: Arc<dyn DialAuthorizer>) -> Self {
+        self.dial_authorizer = authorizer;
         self
     }
 
@@ -685,10 +709,20 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake,
             eth_max_message_size,
             discard_full_transactions,
+            dial_authorizer,
+            secure_dial_authorizer,
             required_block_hashes,
             network_id,
             snap_enabled,
         } = self;
+
+        // The secure Chainwatch profile has no permissive fallback. The builder cannot report an
+        // error, so reject the insecure combination here instead of silently allowing every dial.
+        assert!(
+            !(secure_dial_authorizer && dial_authorizer.is_permissive()),
+            "chainwatch secure mode requires a restrictive DialAuthorizer; \
+             PermissiveDialAuthorizer was installed"
+        );
 
         let head = head.unwrap_or_else(|| Head {
             hash: chain_spec.genesis_hash(),
@@ -783,6 +817,8 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             handshake,
             eth_max_message_size,
             discard_full_transactions,
+            dial_authorizer,
+            secure_dial_authorizer,
             required_block_hashes,
         }
     }
@@ -831,10 +867,29 @@ mod tests {
         NetworkConfigBuilder::new(secret_key, Runtime::test())
     }
 
+    fn restrictive_authorizer() -> Arc<dyn DialAuthorizer> {
+        Arc::new(crate::test_utils::TestDialAuthorizer::new(Default::default()))
+    }
+
     #[test]
-    fn test_chainwatch_security_discards_full_transactions() {
-        let config = builder().chainwatch_p2p_security().build(NoopProvider::default());
+    fn test_chainwatch_security_requires_authorizer_and_keeps_d9() {
+        let config = builder()
+            .chainwatch_p2p_security(restrictive_authorizer())
+            .build(NoopProvider::default());
         assert!(config.discard_full_transactions);
+        assert!(config.secure_dial_authorizer);
+        assert!(!config.dial_authorizer.is_permissive());
+    }
+
+    #[test]
+    #[should_panic(expected = "chainwatch secure mode requires a restrictive DialAuthorizer")]
+    fn test_chainwatch_security_rejects_permissive_authorizer() {
+        // Installing the compatibility authorizer after the secure profile must not silently
+        // downgrade it.
+        let _ = builder()
+            .chainwatch_p2p_security(restrictive_authorizer())
+            .dial_authorizer(Arc::new(crate::dial_authorizer::PermissiveDialAuthorizer))
+            .build(NoopProvider::default());
     }
 
     #[test]

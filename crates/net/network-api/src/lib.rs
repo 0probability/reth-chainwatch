@@ -41,12 +41,52 @@ use reth_eth_wire_types::{
     capability::Capabilities, Capability, DisconnectReason, EthVersion, NetworkPrimitives,
     UnifiedStatus,
 };
+use alloy_primitives::B256;
 use reth_network_p2p::sync::NetworkSyncUpdater;
 use reth_network_peers::NodeRecord;
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Instant};
 
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
+
+/// Context claims bound to an authorized outbound dial.
+///
+/// These are opaque to Reth callers: only the installed `DialAuthorizer` supplies them. Reth
+/// revalidates them immediately before the final TCP connect and again after the `RLPx` handshake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialContext {
+    /// Authorized sensor profile identifier.
+    pub profile: u64,
+    /// P2P network identifier.
+    pub network_id: u64,
+    /// EIP-155 chain identifier.
+    pub chain_id: u64,
+    /// Trusted genesis hash.
+    pub genesis_hash: B256,
+    /// Chainwatch trusted-context revision.
+    pub context_revision: u64,
+    /// Chainwatch writer epoch.
+    pub writer_epoch: u64,
+    /// Chainwatch publication sequence.
+    pub publication_sequence: u64,
+    /// Authorization generation. Revoking this generation invalidates all bound permits.
+    pub generation: u64,
+}
+
+/// Opaque, Reth-generated identifier of one issued dial authorization.
+///
+/// Reth mints the value and hands it to the installed `DialAuthorizer`, which records the
+/// authorization in its own bounded state. A `DialPermit` carries only this ticket (plus the
+/// peer/endpoint binding Reth itself enforces), so the final gate consults authoritative
+/// authorizer state instead of claims copied at issuance time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DialTicket(pub u64);
+
+impl std::fmt::Display for DialTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dial-ticket#{}", self.0)
+    }
+}
 
 /// Helper trait that unifies network API needed to launch node.
 pub trait FullNetwork:
@@ -220,13 +260,14 @@ pub trait Peers: PeersInfo {
     /// Unbans the given peer.
     fn unban_peer(&self, peer: PeerId);
 
-    /// Connect to the given peer. NOTE: if the maximum number of outbound sessions is reached,
-    /// this won't do anything. See `reth_network::SessionManager::dial_outbound`.
+    /// Legacy raw connect. The security-patched manager rejects this for outbound dialing; use
+    /// `NetworkHandle::connect_peer_authorized` instead.
     fn connect_peer(&self, peer: PeerId, tcp_addr: SocketAddr) {
         self.connect_peer_kind(peer, PeerKind::Static, tcp_addr, None)
     }
 
-    /// Connects a peer to the known peer set, with the given kind.
+    /// Legacy raw connect with the given kind. The security-patched manager rejects this for
+    /// outbound dialing; use `NetworkHandle::connect_peer_kind_authorized` instead.
     fn connect_peer_kind(
         &self,
         peer: PeerId,

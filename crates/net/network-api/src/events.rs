@@ -13,6 +13,7 @@ use reth_network_p2p::{
     snap::client::SnapResponse,
 };
 use reth_network_peers::{NodeRecord, PeerId};
+use crate::DialContext;
 use reth_network_types::{PeerAddr, PeerKind};
 use reth_tokio_util::EventStream;
 use std::{
@@ -72,6 +73,11 @@ pub struct SessionInfo {
     pub version: EthVersion,
     /// The kind of peer this session represents
     pub peer_kind: PeerKind,
+    /// Dial authorization context for outbound sessions, if any.
+    ///
+    /// The transport adapter must revalidate this context after the handshake and disconnect the
+    /// session on failure.
+    pub dial_context: Option<DialContext>,
 }
 
 /// (Non-exhaustive) List of the different events emitted by the network that are of interest for

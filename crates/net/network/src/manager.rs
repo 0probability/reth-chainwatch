@@ -18,6 +18,8 @@
 use crate::{
     budget::{DEFAULT_BUDGET_TRY_DRAIN_NETWORK_HANDLE_CHANNEL, DEFAULT_BUDGET_TRY_DRAIN_SWARM},
     config::NetworkConfig,
+    dial_revocation::DialGenerationRevocation,
+    shutdown_signal::ShutdownSignal,
     discovery::Discovery,
     error::{NetworkError, ServiceKind},
     eth_requests::IncomingEthRequest,
@@ -68,7 +70,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, trace, warn};
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
@@ -110,8 +112,17 @@ pub struct NetworkManager<N: NetworkPrimitives = EthNetworkPrimitives> {
     swarm: Swarm<N>,
     /// Underlying network handle that can be shared.
     handle: NetworkHandle<N>,
-    /// Receiver half of the command channel set up between this type and the [`NetworkHandle`]
-    from_handle_rx: UnboundedReceiverStream<NetworkHandleMessage<N>>,
+    /// Receiver half of the bounded command channel set up between this type and the
+    /// [`NetworkHandle`].
+    from_handle_rx: ReceiverStream<NetworkHandleMessage<N>>,
+    /// The single installed outbound dial authorizer.
+    dial_authorizer: Arc<dyn crate::dial_authorizer::DialAuthorizer>,
+    /// Shared monotonic generation revocation mark, observed level-triggered.
+    dial_revocation: Arc<DialGenerationRevocation>,
+    /// Shared non-lossy shutdown signal, observed level-triggered.
+    shutdown: Arc<ShutdownSignal>,
+    /// Highest revoked generation already applied to queues and sessions.
+    applied_dial_revocation: u64,
     /// Handles block imports according to the `eth` protocol.
     block_import: Box<dyn BlockImport<N::NewBlockPayload>>,
     /// Sender for high level network events.
@@ -262,11 +273,22 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             handshake,
             eth_max_message_size,
             discard_full_transactions,
+            dial_authorizer,
+            secure_dial_authorizer,
             required_block_hashes,
         } = config;
 
-        let peers_manager = PeersManager::new(peers_config);
+        // Defensive: `NetworkConfigBuilder::build` already rejects this combination, but a
+        // hand-assembled `NetworkConfig` must not slip a permissive authorizer into secure mode.
+        if secure_dial_authorizer && dial_authorizer.is_permissive() {
+            return Err(NetworkError::DialAuthorizerNotInstalled)
+        }
+
+        let peers_manager =
+            PeersManager::with_dial_authorizer(peers_config, Arc::clone(&dial_authorizer));
         let peers_handle = peers_manager.handle();
+        let dial_revocation = Arc::new(DialGenerationRevocation::default());
+        let shutdown = Arc::new(ShutdownSignal::default());
 
         let incoming = ConnectionListener::bind(listener_addr).await.map_err(|err| {
             NetworkError::from_io_error(err, ServiceKind::Listener(listener_addr))
@@ -320,6 +342,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             handshake,
             eth_max_message_size,
             discard_full_transactions,
+            Arc::clone(&dial_authorizer),
             network_mode.is_stake(),
         );
 
@@ -332,7 +355,8 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
         let swarm = Swarm::new(incoming, sessions, state);
 
-        let (to_manager_tx, from_handle_rx) = mpsc::unbounded_channel();
+        let (to_manager_tx, from_handle_rx) =
+            mpsc::channel(crate::network::NETWORK_HANDLE_CHANNEL_CAPACITY);
 
         let event_sender: EventSender<NetworkEvent<PeerRequest<N>>> = Default::default();
 
@@ -340,6 +364,9 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             Arc::clone(&num_active_peers),
             Arc::new(Mutex::new(listener_addr)),
             to_manager_tx,
+            Arc::clone(&dial_authorizer),
+            Arc::clone(&dial_revocation),
+            Arc::clone(&shutdown),
             secret_key,
             local_peer_id,
             peers_handle,
@@ -361,7 +388,11 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         Ok(Self {
             swarm,
             handle,
-            from_handle_rx: UnboundedReceiverStream::new(from_handle_rx),
+            from_handle_rx: ReceiverStream::new(from_handle_rx),
+            dial_authorizer,
+            dial_revocation,
+            shutdown,
+            applied_dial_revocation: 0,
             block_import,
             event_sender,
             to_transactions_manager: None,
@@ -748,7 +779,20 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 self.swarm.peers_mut().unban_peer_by_admin(peer_id);
             }
             NetworkHandleMessage::ConnectPeer(peer_id, kind, addr) => {
-                self.swarm.state_mut().add_and_connect(peer_id, kind, addr);
+                warn!(
+                    target: "net",
+                    ?peer_id, ?kind, ?addr,
+                    "rejecting raw unauthenticated outbound connect"
+                );
+            }
+            NetworkHandleMessage::ConnectPeerAuthorized { permit, kind } => {
+                // The permit may have been queued before a generation revocation. Do not reserve
+                // a peer slot or enqueue a dial for a permit that can no longer be consumed.
+                if !self.swarm.is_shutting_down() &&
+                    self.dial_authorizer.is_live(permit.ticket())
+                {
+                    self.swarm.state_mut().add_and_connect_permit(permit, kind);
+                }
             }
             NetworkHandleMessage::SetNetworkState(net_state) => {
                 // Sets network connection state between Active and Hibernate.
@@ -758,10 +802,6 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 self.swarm.on_network_state_change(net_state);
             }
 
-            NetworkHandleMessage::Shutdown(tx) => {
-                self.perform_network_shutdown();
-                let _ = tx.send(());
-            }
             NetworkHandleMessage::ReputationChange(peer_id, kind) => {
                 self.swarm.peers_mut().apply_reputation_change(&peer_id, kind);
             }
@@ -813,6 +853,33 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         }
     }
 
+    /// Performs a requested shutdown exactly once and wakes every waiter.
+    fn apply_shutdown(&mut self) {
+        if !self.shutdown.is_requested() || self.shutdown.is_completed() {
+            return
+        }
+        self.perform_network_shutdown();
+        self.shutdown.complete();
+    }
+
+    /// Applies any newly revoked generation to the authorizer, queued actions, pending sessions,
+    /// and in-flight connecting sessions.
+    ///
+    /// The shared high-water mark is the source of truth, so repeated calls are idempotent and
+    /// coalesced: only an advance past `applied_dial_revocation` does work.
+    fn apply_dial_revocation(&mut self) {
+        let Some(through) = self.dial_revocation.revoked_through() else { return };
+        if through <= self.applied_dial_revocation {
+            return
+        }
+        self.applied_dial_revocation = through;
+        // Revoke first so a stale permit cannot be consumed even if a queue entry survives.
+        self.dial_authorizer.revoke_generation(through);
+        self.swarm.state_mut().revoke_dial_generation(through);
+        self.swarm.sessions_mut().revoke_dial_generation(through);
+        self.update_pending_connection_metrics();
+    }
+
     fn on_swarm_event(&mut self, event: SwarmEvent<N>) {
         // handle event
         match event {
@@ -845,6 +912,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 messages,
                 status,
                 direction,
+                dial_context,
             } => {
                 let total_active = self.num_active_peers.fetch_add(1, Ordering::Relaxed) + 1;
                 self.metrics.connected_peers.set(total_active as f64);
@@ -888,6 +956,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     status,
                     version,
                     peer_kind,
+                    dial_context,
                 };
 
                 self.event_sender
@@ -1145,6 +1214,13 @@ impl<N: NetworkPrimitives> Future for NetworkManager<N> {
 
         let this = self.get_mut();
 
+        // Level-triggered security signals: register first, then check, so a request racing this
+        // poll either is seen below or wakes us. Neither is ever lost to a full queue.
+        this.dial_revocation.register(cx.waker());
+        this.shutdown.register(cx.waker());
+        this.apply_shutdown();
+        this.apply_dial_revocation();
+
         // poll new block imports (expected to be a noop for POS)
         while let Poll::Ready(outcome) = this.block_import.poll(cx) {
             this.on_block_import_result(outcome);
@@ -1182,6 +1258,9 @@ impl<N: NetworkPrimitives> Future for NetworkManager<N> {
             |msg| this.on_handle_message(msg),
             error!("Network channel closed");
         );
+        // A revocation can arrive while normal messages are drained; apply it before any queued
+        // dial is acted on in this poll.
+        this.apply_dial_revocation();
         poll_durations.acc_network_handle = start_network_handle.elapsed();
 
         // process incoming messages from the network
@@ -1196,7 +1275,9 @@ impl<N: NetworkPrimitives> Future for NetworkManager<N> {
             start_network_handle.elapsed() - poll_durations.acc_network_handle;
 
         // all streams are fully drained and import futures pending
-        if maybe_more_handle_messages || maybe_more_swarm_events {
+        if maybe_more_handle_messages ||
+            maybe_more_swarm_events
+        {
             // make sure we're woken up again
             cx.waker().wake_by_ref();
             return Poll::Pending
@@ -1383,5 +1464,208 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
+    }
+
+    fn auth_context(generation: u64) -> reth_network_api::DialContext {
+        reth_network_api::DialContext { generation, ..Default::default() }
+    }
+
+    async fn secure_network(
+        authorizer: Arc<crate::test_utils::TestDialAuthorizer>,
+    ) -> NetworkManager<EthNetworkPrimitives> {
+        let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .dial_authorizer(authorizer)
+        .build(NoopProvider::default());
+        NetworkManager::new(config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn raw_connect_api_is_rejected_without_tcp() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut network = secure_network(authorizer).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_id = reth_network_peers::PeerId::random();
+
+        reth_network_api::Peers::connect_peer(network.handle(), peer_id, addr);
+        reth_network_api::Peers::connect_peer_kind(
+            network.handle(),
+            reth_network_peers::PeerId::random(),
+            reth_network_types::PeerKind::Basic,
+            addr,
+            None,
+        );
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert_eq!(network.swarm.peers().num_pending_outbound_connections(), 0);
+
+        let mut accept = Box::pin(listener.accept());
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_reports_full_and_control_still_revokes() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(5)));
+        let mut network = secure_network(authorizer.clone()).await;
+        let handle = network.handle().clone();
+        for _ in 0..crate::network::NETWORK_HANDLE_CHANNEL_CAPACITY {
+            handle.update_status(reth_ethereum_forks::Head::default());
+        }
+
+        let peer_id = reth_network_peers::PeerId::random();
+        let addr: SocketAddr = "127.0.0.1:30303".parse().unwrap();
+        assert_eq!(
+            handle.connect_peer_authorized(peer_id, addr).unwrap_err(),
+            crate::dial_authorizer::DialAuthorizationError::QueueFull
+        );
+
+        handle.revoke_dial_generation(5);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert!(authorizer.is_revoked(5));
+        assert_eq!(network.swarm.sessions().num_pending_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_works_while_normal_queue_is_full() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut network = secure_network(authorizer).await;
+        let handle = network.handle().clone();
+        for _ in 0..crate::network::NETWORK_HANDLE_CHANNEL_CAPACITY {
+            handle.update_status(reth_ethereum_forks::Head::default());
+        }
+
+        let shutdown = handle.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert!(shutdown.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn revoking_issued_permit_releases_peer_slot() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(9)));
+        let mut network = secure_network(authorizer.clone()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_id = reth_network_peers::PeerId::random();
+        let addr = listener.local_addr().unwrap();
+        let permit = authorizer.mint_permit(peer_id, addr);
+        network.on_handle_message(NetworkHandleMessage::ConnectPeerAuthorized {
+            permit,
+            kind: reth_network_types::PeerKind::Basic,
+        });
+        assert_eq!(network.swarm.peers().num_pending_outbound_connections(), 1);
+
+        network.handle().revoke_dial_generation(9);
+        network.apply_dial_revocation();
+        assert_eq!(network.swarm.peers().num_pending_outbound_connections(), 0);
+        assert!(authorizer.is_revoked(9));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        let mut accept = Box::pin(listener.accept());
+        assert!(futures::poll!(accept.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn revoked_permit_queued_before_processing_is_dropped() {
+        use crate::dial_authorizer::DialAuthorizer;
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(11)));
+        let mut network = secure_network(authorizer.clone()).await;
+        let peer_id = reth_network_peers::PeerId::random();
+        // Mint first, then revoke while the permit is still queued and unprocessed.
+        let permit = authorizer.mint_permit(peer_id, "127.0.0.1:30303".parse().unwrap());
+        authorizer.revoke_generation(11);
+        network.on_handle_message(NetworkHandleMessage::ConnectPeerAuthorized {
+            permit,
+            kind: reth_network_types::PeerKind::Basic,
+        });
+        assert_eq!(network.swarm.peers().num_pending_outbound_connections(), 0);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "chainwatch secure mode requires a restrictive DialAuthorizer")]
+    async fn secure_profile_rejects_permissive_authorizer_at_construction() {
+        let _ = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .chainwatch_p2p_security(Arc::new(crate::dial_authorizer::PermissiveDialAuthorizer))
+        .build(NoopProvider::default());
+    }
+
+    #[tokio::test]
+    async fn secure_profile_accepts_restrictive_authorizer() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .chainwatch_p2p_security(authorizer)
+        .build(NoopProvider::default());
+        assert!(config.discard_full_transactions);
+        assert!(NetworkManager::new(config).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn rapid_revocations_coalesce_to_high_water_mark() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut network = secure_network(authorizer.clone()).await;
+        for generation in [3, 1, 7, 5, 9] {
+            network.handle().revoke_dial_generation(generation);
+        }
+        network.apply_dial_revocation();
+        assert_eq!(authorizer.revoked_through(), Some(9));
+        // An older revocation cannot undo the newer mark.
+        network.handle().revoke_dial_generation(2);
+        network.apply_dial_revocation();
+        assert_eq!(authorizer.revoked_through(), Some(9));
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert_eq!(authorizer.revoked_through(), Some(9));
+    }
+
+    #[tokio::test]
+    async fn revocation_wakes_an_idle_manager() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut network = secure_network(authorizer.clone()).await;
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert_eq!(authorizer.revoked_through(), None);
+
+        // No queue involvement: the atomic mark wakes the manager.
+        network.handle().revoke_dial_generation(4);
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert_eq!(authorizer.revoked_through(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn shutdown_works_while_both_paths_are_busy() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut network = secure_network(authorizer).await;
+        let handle = network.handle().clone();
+        // Saturate the normal queue, then request shutdown plus a revocation.
+        for _ in 0..crate::network::NETWORK_HANDLE_CHANNEL_CAPACITY {
+            handle.update_status(reth_ethereum_forks::Head::default());
+        }
+        handle.revoke_dial_generation(6);
+        let shutdown = handle.shutdown();
+        tokio::pin!(shutdown);
+        // The request is issued when the future is first polled.
+        assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut network).poll(&mut cx).is_pending());
+        assert!(shutdown.await.is_ok());
+        assert!(network.shutdown.is_completed());
     }
 }

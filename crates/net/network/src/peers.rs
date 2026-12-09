@@ -2,6 +2,7 @@
 
 use crate::{
     cache::LruMap,
+    dial_authorizer::{DialAuthorizer, DialPermit, PermissiveDialAuthorizer},
     error::SessionError,
     session::{Direction, PendingSessionHandshakeError},
     swarm::NetworkConnectionState,
@@ -22,7 +23,7 @@ use reth_network_peers::{NodeRecord, PeerId, TrustedPeer};
 use reth_network_types::{
     is_connection_failed_reputation,
     peers::{
-        config::{PeerBackoffDurations, PEER_ROTATION_MIN_UPTIME},
+        config::{PeerBackoffDurations, MAX_CONCURRENT_OUTBOUND_DIALS, PEER_ROTATION_MIN_UPTIME},
         reputation::{DEFAULT_REPUTATION, MAX_TRUSTED_PEER_REPUTATION_CHANGE},
     },
     BackoffKind, ConnectionsConfig, Peer, PeerAddr, PeerConnectionState, PeerKind, PeersConfig,
@@ -34,6 +35,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -112,11 +114,21 @@ pub struct PeersManager {
     peer_rotation_sleep: Option<Pin<Box<Sleep>>>,
     /// Mean duration for computing jittered rotation intervals. `None` when rotation is disabled.
     peer_rotation_mean: Option<Duration>,
+    /// The single installed outbound dial authorizer.
+    dial_authorizer: Arc<dyn DialAuthorizer>,
 }
 
 impl PeersManager {
     /// Create a new instance with the given config
-    pub fn new(config: PeersConfig) -> Self {
+    pub(crate) fn new(config: PeersConfig) -> Self {
+        Self::with_dial_authorizer(config, Arc::new(PermissiveDialAuthorizer))
+    }
+
+    /// Create a new instance with the single installed dial authorizer.
+    pub(crate) fn with_dial_authorizer(
+        config: PeersConfig,
+        dial_authorizer: Arc<dyn DialAuthorizer>,
+    ) -> Self {
         let PeersConfig {
             refill_slots_interval,
             connection_info,
@@ -244,6 +256,7 @@ impl PeersManager {
             peer_rotation_sleep: peer_rotation_interval
                 .map(|mean| Box::pin(tokio::time::sleep(jitter_rotation_interval(mean)))),
             peer_rotation_mean: peer_rotation_interval,
+            dial_authorizer,
         }
     }
 
@@ -678,6 +691,28 @@ impl PeersManager {
         }
     }
 
+    /// Cancels a pending outbound slot if the peer is still waiting to dial.
+    pub(crate) fn cancel_pending_out(&mut self, peer_id: PeerId) {
+        self.on_outgoing_pending_session_gracefully_closed(&peer_id);
+    }
+
+    /// Removes every queued dial bound to `generation` and releases its peer slot.
+    pub(crate) fn revoke_dial_generation(&mut self, generation: u64) {
+        let mut cancelled = Vec::new();
+        self.queued_actions.retain(|action| {
+            if let PeerAction::Connect { peer_id, permit, .. } = action &&
+                crate::dial_revocation::generation_revoked(permit.generation(), generation)
+            {
+                cancelled.push(*peer_id);
+                return false
+            }
+            true
+        });
+        for peer_id in cancelled {
+            self.cancel_pending_out(peer_id);
+        }
+    }
+
     /// Invoked when an _outgoing_ pending session was closed during authentication or the
     /// handshake.
     pub(crate) fn on_outgoing_pending_session_dropped(
@@ -1105,9 +1140,27 @@ impl PeersManager {
         }
     }
 
-    /// Connect to the given peer. NOTE: if the maximum number of outbound sessions is reached,
-    /// this won't do anything. See `reth_network::SessionManager::dial_outbound`.
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// Issues one permit from the installed authorizer.
+    pub(crate) fn issue_dial_permit(
+        &self,
+        peer_id: PeerId,
+        remote_addr: SocketAddr,
+    ) -> Option<DialPermit> {
+        let ticket = crate::dial_authorizer::mint_dial_ticket();
+        self.dial_authorizer.issue(ticket, peer_id, remote_addr).map(|context| {
+            DialPermit::new(
+                peer_id,
+                remote_addr,
+                ticket,
+                context,
+                self.dial_authorizer.permit_ttl(),
+                Arc::clone(&self.dial_authorizer),
+            )
+        })
+    }
+
+    /// Connect to the given peer in tests. Production raw dials are rejected by the manager.
+    #[cfg(test)]
     pub(crate) fn add_and_connect(
         &mut self,
         peer_id: PeerId,
@@ -1117,9 +1170,8 @@ impl PeersManager {
         self.add_and_connect_kind(peer_id, PeerKind::Basic, addr, fork_id)
     }
 
-    /// Connects a peer and its address with the given kind.
-    ///
-    /// Note: This is invoked on demand via an external command received by the manager
+    /// Test-only raw helper that obtains a permit from the installed authorizer.
+    #[cfg(test)]
     pub(crate) fn add_and_connect_kind(
         &mut self,
         peer_id: PeerId,
@@ -1127,6 +1179,20 @@ impl PeersManager {
         addr: PeerAddr,
         fork_id: Option<ForkId>,
     ) {
+        if let Some(permit) = self.issue_dial_permit(peer_id, addr.tcp()) {
+            self.add_and_connect_permit(permit, kind, fork_id)
+        }
+    }
+
+    /// Connects a peer using an already-issued permit.
+    pub(crate) fn add_and_connect_permit(
+        &mut self,
+        permit: DialPermit,
+        kind: PeerKind,
+        fork_id: Option<ForkId>,
+    ) {
+        let peer_id = permit.peer_id();
+        let addr = PeerAddr::from_tcp(permit.remote_addr());
         let ip_addr = addr.tcp().ip();
 
         // Check if the IP is in the allowed ranges (netrestrict)
@@ -1150,8 +1216,11 @@ impl PeersManager {
                     // Try connecting again.
                     peer.state = PeerConnectionState::PendingOut;
                     self.connection_info.inc_pending_out();
-                    self.queued_actions
-                        .push_back(PeerAction::Connect { peer_id, remote_addr: addr.tcp() });
+                    self.queued_actions.push_back(PeerAction::Connect {
+                        peer_id,
+                        remote_addr: addr.tcp(),
+                        permit: Box::new(permit),
+                    });
                 }
             }
             Entry::Vacant(entry) => {
@@ -1161,8 +1230,11 @@ impl PeersManager {
                 peer.fork_id = fork_id.map(Box::new);
                 entry.insert(peer);
                 self.connection_info.inc_pending_out();
-                self.queued_actions
-                    .push_back(PeerAction::Connect { peer_id, remote_addr: addr.tcp() });
+                self.queued_actions.push_back(PeerAction::Connect {
+                    peer_id,
+                    remote_addr: addr.tcp(),
+                    permit: Box::new(permit),
+                });
             }
         }
 
@@ -1304,12 +1376,22 @@ impl PeersManager {
             // peers can never crowd them out; only the concurrent dial limit applies to them.
             let has_out_capacity = self.connection_info.has_out_capacity();
             let action = {
-                let Some((peer_id, peer)) = self.best_unconnected(!has_out_capacity) else { break };
+                let Some((peer_id, remote_addr)) = self
+                    .best_unconnected(!has_out_capacity)
+                    .map(|(peer_id, peer)| (peer_id, peer.addr.tcp()))
+                else {
+                    break
+                };
 
+                // A denied permit stops this refill pass. Revalidation happens again at the TCP
+                // boundary, so a permit can never become an unpermitted dial.
+                let Some(permit) = self.issue_dial_permit(peer_id, remote_addr) else { break };
+
+                let Some(peer) = self.peers.get_mut(&peer_id) else { break };
                 trace!(target: "net::peers", ?peer_id, addr=?peer.addr, "schedule outbound connection");
 
                 peer.state = PeerConnectionState::PendingOut;
-                PeerAction::Connect { peer_id, remote_addr: peer.addr.tcp() }
+                PeerAction::Connect { peer_id, remote_addr, permit: Box::new(permit) }
             };
 
             self.connection_info.inc_pending_out();
@@ -1478,6 +1560,10 @@ pub struct ConnectionInfo {
 impl ConnectionInfo {
     /// Returns a new [`ConnectionInfo`] with the given config.
     const fn new(config: ConnectionsConfig) -> Self {
+        let mut config = config;
+        if config.max_concurrent_outbound_dials > MAX_CONCURRENT_OUTBOUND_DIALS {
+            config.max_concurrent_outbound_dials = MAX_CONCURRENT_OUTBOUND_DIALS;
+        }
         Self { config, num_outbound: 0, num_pending_out: 0, num_inbound: 0, num_pending_in: 0 }
     }
 
@@ -1564,6 +1650,8 @@ pub enum PeerAction {
         peer_id: PeerId,
         /// Where to reach the node
         remote_addr: SocketAddr,
+        /// One-shot authorization for this dial.
+        permit: Box<DialPermit>,
     },
     /// Disconnect an existing connection.
     Disconnect {
@@ -1739,7 +1827,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -1766,7 +1854,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, tcp_addr);
             }
@@ -2399,7 +2487,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2558,7 +2646,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2625,7 +2713,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2676,7 +2764,7 @@ mod tests {
         let socket_addr = peers.peers.get(&peer).unwrap().addr.tcp();
 
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2711,7 +2799,7 @@ mod tests {
         tokio::time::sleep(peers.backoff_durations.medium).await;
 
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2733,7 +2821,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2768,7 +2856,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -2909,14 +2997,14 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, trusted_peer);
                 assert_eq!(remote_addr, trusted_sock);
             }
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, basic_peer);
                 assert_eq!(remote_addr, basic_sock);
             }
@@ -2954,7 +3042,7 @@ mod tests {
         peers.queued_actions.clear();
         peers.fill_outbound_slots();
         match peers.queued_actions.pop_front() {
-            Some(PeerAction::Connect { peer_id, remote_addr }) => {
+            Some(PeerAction::Connect { peer_id, remote_addr, .. }) => {
                 assert_eq!(peer_id, trusted_peer);
                 assert_eq!(remote_addr, trusted_sock);
             }
@@ -2998,7 +3086,7 @@ mod tests {
             _ => unreachable!(),
         }
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, trusted_peer);
                 assert_eq!(remote_addr, trusted_sock);
             }
@@ -3550,7 +3638,7 @@ mod tests {
         assert_eq!(peers.peers.get(&peer).unwrap().state, PeerConnectionState::PendingOut);
 
         match event!(peers) {
-            PeerAction::Connect { peer_id, remote_addr } => {
+            PeerAction::Connect { peer_id, remote_addr, .. } => {
                 assert_eq!(peer_id, peer);
                 assert_eq!(remote_addr, socket_addr);
             }
@@ -3824,7 +3912,7 @@ mod tests {
         );
         peers.fill_outbound_slots();
         assert!(
-            matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id, remote_addr })
+            matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id, remote_addr, .. })
             if peer_id == allowed.id && remote_addr == allowed.tcp_addr())
         );
         assert!(peers.queued_actions.is_empty());
@@ -4545,7 +4633,7 @@ mod tests {
             peers.queued_actions.clear();
             peers.fill_outbound_slots();
             assert!(
-                matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id: id, remote_addr }) if id == peer_id && remote_addr == addr)
+                matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id: id, remote_addr, .. }) if id == peer_id && remote_addr == addr)
             );
             assert!(peers.queued_actions.is_empty());
         }
@@ -4674,10 +4762,63 @@ mod tests {
             );
             peers.fill_outbound_slots();
             assert!(
-                matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id, remote_addr })
+                matches!(peers.queued_actions.pop_front(), Some(PeerAction::Connect { peer_id, remote_addr, .. })
                 if peer_id == allowed.id && remote_addr == allowed.tcp_addr())
             );
             assert!(peers.queued_actions.is_empty());
         }
+    }
+
+    fn dial_context(generation: u64) -> reth_network_api::DialContext {
+        reth_network_api::DialContext { generation, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn automatic_refill_requires_an_authorized_permit() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(dial_context(1)));
+        authorizer.set_deny(true);
+        let mut peers = PeersManager::with_dial_authorizer(PeersConfig::test(), authorizer);
+        let peer = PeerId::random();
+        peers.add_peer(peer, PeerAddr::from_tcp("127.0.0.1:30303".parse().unwrap()), None);
+        peers.fill_outbound_slots();
+
+        assert!(!matches!(peers.queued_actions.front(), Some(PeerAction::Connect { .. })));
+        assert_eq!(peers.connection_info.num_pending_out, 0);
+        assert_eq!(peers.peers[&peer].state, PeerConnectionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_queued_generation_releases_the_peer_slot() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(dial_context(4)));
+        let mut peers = PeersManager::with_dial_authorizer(PeersConfig::test(), authorizer);
+        let peer = PeerId::random();
+        let addr: SocketAddr = "127.0.0.1:30303".parse().unwrap();
+        peers.add_peer(peer, PeerAddr::from_tcp(addr), None);
+        peers.fill_outbound_slots();
+
+        assert!(peers.queued_actions.iter().any(|action| {
+            matches!(action, PeerAction::Connect { permit, .. } if permit.generation() == 4)
+        }));
+        assert_eq!(peers.connection_info.num_pending_out, 1);
+
+        peers.revoke_dial_generation(4);
+        assert!(!peers.queued_actions.iter().any(|a| matches!(a, PeerAction::Connect { .. })));
+        assert_eq!(peers.connection_info.num_pending_out, 0);
+        assert_eq!(peers.peers[&peer].state, PeerConnectionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn trusted_and_persisted_dial_paths_still_require_authorization() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(dial_context(1)));
+        authorizer.set_deny(true);
+        let trusted = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let persisted = NodeRecord::new("127.0.0.1:30304".parse().unwrap(), PeerId::random());
+        let mut config = PeersConfig::test().with_trusted_nodes(vec![trusted.into()]);
+        config.persisted_peers.push(PersistedPeerInfo::from_node_record(persisted));
+        let mut peers = PeersManager::with_dial_authorizer(config, authorizer);
+
+        peers.fill_outbound_slots();
+        assert!(!peers.queued_actions.iter().any(|a| matches!(a, PeerAction::Connect { .. })));
+        assert_eq!(peers.connection_info.num_pending_out, 0);
     }
 }

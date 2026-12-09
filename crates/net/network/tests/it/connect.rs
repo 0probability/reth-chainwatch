@@ -427,7 +427,10 @@ async fn test_disconnect_then_connect() {
     let (peer, _) = listener0.next_session_closed().await.unwrap();
     assert_eq!(peer, *peer1.peer_id());
 
-    peer0.network().connect_peer(*peer1.peer_id(), peer1.local_addr());
+    peer0
+        .network()
+        .connect_peer_authorized(*peer1.peer_id(), peer1.local_addr())
+        .unwrap();
     assert_eq!(listener0.next_session_established().await, Some(*peer1.peer_id()));
 }
 

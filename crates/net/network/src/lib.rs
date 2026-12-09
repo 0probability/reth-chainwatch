@@ -125,6 +125,9 @@ pub mod test_utils;
 
 pub mod cache;
 pub mod config;
+pub mod dial_authorizer;
+pub mod dial_revocation;
+pub mod shutdown_signal;
 pub mod error;
 pub mod eth_requests;
 pub mod import;
@@ -164,6 +167,11 @@ pub use session::{
 
 pub use builder::NetworkBuilder;
 pub use config::{NetworkConfig, NetworkConfigBuilder};
+pub use dial_authorizer::{
+    DialAuthorizationError, DialAuthorizer, DialPermit, DEFAULT_DIAL_PERMIT_TTL,
+};
+pub use dial_revocation::DialGenerationRevocation;
+pub use shutdown_signal::ShutdownSignal;
 pub use discovery::Discovery;
 pub use fetch::FetchClient;
 pub use flattened_response::FlattenedResponse;

@@ -10,7 +10,7 @@ use reth_eth_wire::{
     errors::EthStreamError, Capabilities, DisconnectReason, EthVersion, NetworkPrimitives,
     UnifiedStatus,
 };
-use reth_network_api::PeerInfo;
+use reth_network_api::{DialContext, PeerInfo};
 use reth_network_peers::{NodeRecord, PeerId};
 use reth_network_types::PeerKind;
 use std::{io, net::SocketAddr, sync::Arc, time::Instant};
@@ -30,6 +30,8 @@ pub struct PendingSessionHandle {
     pub(crate) disconnect_tx: Option<oneshot::Sender<()>>,
     /// The direction of the session
     pub(crate) direction: Direction,
+    /// Dial authorization generation for outbound sessions.
+    pub(crate) generation: Option<u64>,
 }
 
 // === impl PendingSessionHandle ===
@@ -45,6 +47,11 @@ impl PendingSessionHandle {
     /// Returns the direction of the pending session (inbound or outbound).
     pub const fn direction(&self) -> Direction {
         self.direction
+    }
+
+    /// Returns the outbound dial generation, if any.
+    pub const fn generation(&self) -> Option<u64> {
+        self.generation
     }
 }
 
@@ -81,6 +88,8 @@ pub struct ActiveSessionHandle<N: NetworkPrimitives> {
     pub(crate) peer_listen_port: Option<u16>,
     /// The Status message the peer sent for the `eth` handshake
     pub(crate) status: Arc<UnifiedStatus>,
+    /// Dial authorization context for outbound sessions.
+    pub(crate) dial_context: Option<DialContext>,
 }
 
 // === impl ActiveSessionHandle ===
@@ -311,6 +320,8 @@ pub enum PendingSessionEvent<N: NetworkPrimitives> {
         ///
         /// See `ActiveSessionHandle::peer_listen_port` for context.
         peer_listen_port: Option<u16>,
+        /// Dial authorization context for outbound sessions.
+        dial_context: Option<Box<DialContext>>,
     },
     /// Handshake unsuccessful, session was disconnected.
     Disconnected {

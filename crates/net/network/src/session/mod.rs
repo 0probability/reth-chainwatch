@@ -11,6 +11,7 @@ pub use types::BlockRangeInfo;
 
 use crate::{
     budget::DEFAULT_BUDGET_PRIORITIZED_EVENTS,
+    dial_authorizer::{DialAuthorizationError, DialAuthorizer, DialPermit},
     message::PeerMessage,
     metrics::SessionManagerMetrics,
     protocol::{IntoRlpxSubProtocol, OnNotSupported, RlpxSubProtocolHandlers, RlpxSubProtocols},
@@ -32,7 +33,7 @@ use reth_eth_wire::{
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
-use reth_network_api::{PeerRequest, PeerRequestSender};
+use reth_network_api::{DialContext, PeerRequest, PeerRequestSender};
 use reth_network_peers::PeerId;
 use reth_network_types::SessionsConfig;
 use reth_primitives_traits::{GotExpected, GotExpectedBoxed};
@@ -133,6 +134,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     eth_max_message_size: usize,
     /// Discard full `Transactions` broadcasts before transaction decoding.
     discard_full_transactions: bool,
+    /// The single installed outbound dial authorizer.
+    dial_authorizer: Arc<dyn DialAuthorizer>,
     /// Shared local range information that gets propagated to active sessions.
     /// This represents the range of blocks that this node can serve to other peers.
     local_range_info: BlockRangeInfo,
@@ -157,6 +160,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         handshake: Arc<dyn EthRlpxHandshake>,
         eth_max_message_size: usize,
         discard_full_transactions: bool,
+        dial_authorizer: Arc<dyn DialAuthorizer>,
         reject_block_announcements: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
@@ -195,6 +199,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             handshake,
             eth_max_message_size,
             discard_full_transactions,
+            dial_authorizer,
             local_range_info,
             reject_block_announcements,
         }
@@ -344,16 +349,16 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         let handle = PendingSessionHandle {
             disconnect_tx: Some(disconnect_tx),
             direction: Direction::Incoming,
+            generation: None,
         };
         self.pending_sessions.insert(session_id, handle);
         self.counter.inc_pending_inbound();
         Ok(session_id)
     }
 
-    /// Starts a new pending session from the local node to the given remote node.
-    /// Skips the dial if the pending outbound session limit is reached.
-    pub fn dial_outbound(&mut self, remote_addr: SocketAddr, remote_peer_id: PeerId) {
-        if let Err(err) = self.try_dial_outbound(remote_addr, remote_peer_id) {
+    /// Starts a new pending session from the local node using an authorization permit.
+    pub fn dial_outbound(&mut self, permit: DialPermit) {
+        if let Err(err) = self.try_dial_outbound(permit) {
             trace!(target: "net", %err, "Outgoing connection rejected, capacity already reached.");
         }
     }
@@ -361,10 +366,17 @@ impl<N: NetworkPrimitives> SessionManager<N> {
     /// Starts an outbound session or reports that no dial was made due to the session limit.
     pub(crate) fn try_dial_outbound(
         &mut self,
-        remote_addr: SocketAddr,
-        remote_peer_id: PeerId,
+        permit: DialPermit,
     ) -> Result<(), ExceedsSessionLimit> {
         self.counter.ensure_pending_outbound()?;
+        // Enforce the security build's hard concurrent dial cap even if the caller configured a
+        // larger session limit.
+        if self.counter.pending_outbound() >= MAX_PENDING_OUTBOUND_DIALS {
+            return Err(ExceedsSessionLimit(MAX_PENDING_OUTBOUND_DIALS))
+        }
+        let remote_addr = permit.remote_addr();
+        let remote_peer_id = permit.peer_id();
+        let generation = permit.generation();
         let session_id = self.next_id();
         let (disconnect_tx, disconnect_rx) = oneshot::channel();
         let pending_events = self.pending_sessions_tx.clone();
@@ -386,8 +398,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 disconnect_rx,
                 pending_events,
                 session_id,
-                remote_addr,
-                remote_peer_id,
+                permit,
                 secret_key,
                 hello_message,
                 status,
@@ -399,10 +410,46 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         let handle = PendingSessionHandle {
             disconnect_tx: Some(disconnect_tx),
             direction: Direction::Outgoing(remote_peer_id),
+            generation: Some(generation),
         };
         self.pending_sessions.insert(session_id, handle);
         self.counter.inc_pending_outbound();
         Ok(())
+    }
+
+    /// Cancels outbound pending sessions and releases their counters for a revoked generation.
+    pub(crate) fn revoke_dial_generation(&mut self, generation: u64) {
+        let active = self
+            .active_sessions
+            .iter()
+            .filter(|(_, session)| {
+                session
+                    .dial_context
+                    .as_ref()
+                    .is_some_and(|context| crate::dial_revocation::generation_revoked(context.generation, generation))
+            })
+            .map(|(peer_id, _)| *peer_id)
+            .collect::<Vec<_>>();
+        for peer_id in active {
+            self.disconnect(peer_id, Some(DisconnectReason::DisconnectRequested));
+        }
+
+        let sessions = self
+            .pending_sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.direction.is_outgoing() &&
+                session.generation.is_some_and(|value| {
+                    crate::dial_revocation::generation_revoked(value, generation)
+                })
+            })
+            .map(|(session_id, _)| *session_id)
+            .collect::<Vec<_>>();
+        for session_id in sessions {
+            if let Some(mut session) = self.remove_pending_session(&session_id) {
+                session.disconnect();
+            }
+        }
     }
 
     /// Initiates a shutdown of the channel.
@@ -623,7 +670,21 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 direction,
                 client_id,
                 peer_listen_port,
+                dial_context,
             } => {
+                if let Some(context) = dial_context.as_deref() &&
+                    !self.dial_authorizer.revalidate_established(context)
+                {
+                    self.disconnect_pending_connection(conn, DisconnectReason::DisconnectRequested);
+                    return Poll::Ready(SessionEvent::OutgoingPendingSessionClosed {
+                        remote_addr,
+                        peer_id,
+                        error: Some(PendingSessionHandshakeError::DialAuthorization(
+                            DialAuthorizationError::ContextRejected,
+                        )),
+                    })
+                }
+
                 // If there's already a session to the peer then we disconnect right away
                 if self.active_sessions.contains_key(&peer_id) {
                     trace!(
@@ -742,6 +803,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     remote_addr,
                     local_addr,
                     peer_listen_port,
+                    dial_context: dial_context.as_deref().cloned(),
                 };
 
                 self.active_sessions.insert(peer_id, handle);
@@ -763,6 +825,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     timeout,
                     range_info: remote_range_info,
                     supports_snap,
+                    dial_context: dial_context.map(|context| *context),
                 })
             }
             PendingSessionEvent::Disconnected { remote_addr, session_id, direction, error } => {
@@ -897,6 +960,8 @@ pub enum SessionEvent<N: NetworkPrimitives> {
         range_info: Option<BlockRangeInfo>,
         /// Whether the connection negotiated `snap/2` and can serve [`PeerRequest::GetSnap`].
         supports_snap: bool,
+        /// Dial authorization context for outbound sessions.
+        dial_context: Option<DialContext>,
     },
     /// The peer was already connected with another session.
     AlreadyConnected {
@@ -986,6 +1051,9 @@ pub enum PendingSessionHandshakeError {
     /// ECIES handshake authenticated.
     #[error("unexpected identity in hello message: {0}")]
     UnexpectedHandshakeIdentity(GotExpectedBoxed<PeerId>),
+    /// The final outbound dial authorization or post-handshake revalidation failed.
+    #[error("dial authorization failed: {0}")]
+    DialAuthorization(DialAuthorizationError),
 }
 
 impl PendingSessionHandshakeError {
@@ -1007,6 +1075,9 @@ impl PendingSessionHandshakeError {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("session limit reached {0}")]
 pub struct ExceedsSessionLimit(pub(crate) u32);
+
+/// Hard cap for concurrent outbound dials in the security build.
+pub const MAX_PENDING_OUTBOUND_DIALS: u32 = 16;
 
 /// Starts a pending session authentication with a timeout.
 pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
@@ -1065,12 +1136,13 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
         status,
         fork_filter,
         extra_handlers,
+        None,
     )
     .await
 }
 
 /// Starts the authentication process for a connection initiated by a remote peer.
-#[instrument(level = "trace", target = "net::network", skip_all, fields(%remote_addr, peer_id = ?remote_peer_id))]
+#[instrument(level = "trace", target = "net::network", skip_all, fields(peer_id = ?permit.peer_id(), remote_addr = ?permit.remote_addr()))]
 #[expect(clippy::too_many_arguments)]
 async fn start_pending_outbound_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
@@ -1079,14 +1151,50 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     mut disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     session_id: SessionId,
-    remote_addr: SocketAddr,
-    remote_peer_id: PeerId,
+    permit: DialPermit,
     secret_key: SecretKey,
     hello: HelloMessageWithProtocols,
     status: UnifiedStatus,
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
 ) {
+    let remote_addr = permit.remote_addr();
+    let remote_peer_id = permit.peer_id();
+
+    if disconnect_rx.try_recv().is_ok() {
+        let _ = events
+            .send(PendingSessionEvent::Disconnected {
+                remote_addr,
+                session_id,
+                direction: Direction::Outgoing(remote_peer_id),
+                error: None,
+            })
+            .await;
+        return
+    }
+
+    // Documented linearization point: successful authorization and one-shot consumption. There is
+    // deliberately no await, channel send, or other scheduling point between this call and
+    // `TcpStream::connect` below. Revocation before this point prevents the dial; revocation after
+    // it cannot retract a SYN already handed to the transport.
+    let dial_context = match permit.authorize_and_consume(
+        remote_peer_id,
+        remote_addr,
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            let _ = events
+                .send(PendingSessionEvent::Disconnected {
+                    remote_addr,
+                    session_id,
+                    direction: Direction::Outgoing(remote_peer_id),
+                    error: Some(PendingSessionHandshakeError::DialAuthorization(error)),
+                })
+                .await;
+            return
+        }
+    };
+
     let connection = tokio::select! {
         _ = &mut disconnect_rx => {
             let _ = events.send(PendingSessionEvent::Disconnected {
@@ -1133,6 +1241,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
         status,
         fork_filter,
         extra_handlers,
+        Some(dial_context),
     )
     .await
 }
@@ -1154,6 +1263,7 @@ async fn authenticate<N: NetworkPrimitives>(
     status: UnifiedStatus,
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
+    dial_context: Option<DialContext>,
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
@@ -1184,6 +1294,7 @@ async fn authenticate<N: NetworkPrimitives>(
             status,
             fork_filter,
             extra_handlers,
+            dial_context,
         )
         .await
     }
@@ -1241,6 +1352,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     mut status: UnifiedStatus,
     fork_filter: ForkFilter,
     mut extra_handlers: RlpxSubProtocolHandlers,
+    dial_context: Option<DialContext>,
 ) -> PendingSessionEvent<N> {
     // Add extra protocols to the hello message
     extra_handlers.retain(|handler| hello.try_add_protocol(handler.protocol()).is_ok());
@@ -1434,5 +1546,6 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         direction,
         client_id: their_hello.client_version,
         peer_listen_port,
+        dial_context: dial_context.map(Box::new),
     }
 }

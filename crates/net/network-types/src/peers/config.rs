@@ -15,8 +15,12 @@ pub const DEFAULT_MAX_COUNT_PEERS_INBOUND: u32 = 30;
 
 /// Maximum number of available slots for concurrent outgoing dials.
 ///
-/// This restricts how many outbound dials can be performed concurrently.
-pub const DEFAULT_MAX_COUNT_CONCURRENT_OUTBOUND_DIALS: usize = 30;
+/// This restricts how many outbound dials can be performed concurrently. The security patch caps
+/// this at 16 even if a caller configures more.
+pub const DEFAULT_MAX_COUNT_CONCURRENT_OUTBOUND_DIALS: usize = 16;
+
+/// Hard maximum for concurrent outgoing dials in the security build.
+pub const MAX_CONCURRENT_OUTBOUND_DIALS: usize = 16;
 
 /// A temporary timeout for ips on incoming connection attempts.
 pub const INBOUND_IP_THROTTLE_DURATION: Duration = Duration::from_secs(30);
@@ -262,7 +266,12 @@ impl PeersConfig {
 
     /// Maximum allowed concurrent outbound dials.
     pub const fn with_max_concurrent_dials(mut self, max_concurrent_outbound_dials: usize) -> Self {
-        self.connection_info.max_concurrent_outbound_dials = max_concurrent_outbound_dials;
+        self.connection_info.max_concurrent_outbound_dials =
+            if max_concurrent_outbound_dials > MAX_CONCURRENT_OUTBOUND_DIALS {
+                MAX_CONCURRENT_OUTBOUND_DIALS
+            } else {
+                max_concurrent_outbound_dials
+            };
         self
     }
 

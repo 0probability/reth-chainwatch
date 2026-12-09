@@ -114,14 +114,17 @@ impl<N: NetworkPrimitives> Swarm<N> {
 }
 
 impl<N: NetworkPrimitives> Swarm<N> {
-    /// Triggers an outgoing connection, returning whether a session was started.
-    pub(crate) fn dial_outbound(&mut self, remote_addr: SocketAddr, remote_id: PeerId) -> bool {
-        if let Err(err) = self.sessions.try_dial_outbound(remote_addr, remote_id) {
+    /// Triggers an outgoing connection using a one-shot permit.
+    pub(crate) fn dial_outbound(&mut self, permit: crate::dial_authorizer::DialPermit) -> bool {
+        let remote_id = permit.peer_id();
+        let remote_addr = permit.remote_addr();
+        if let Err(err) = self.sessions.try_dial_outbound(permit) {
             trace!(target: "net", %err, "Outgoing connection rejected, capacity already reached.");
             // Leave retries to the refill timer so a saturated session manager cannot busy-loop.
             self.peers_mut().on_outgoing_pending_session_gracefully_closed(&remote_id);
             return false
         }
+        let _ = remote_addr;
         true
     }
 
@@ -143,6 +146,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 timeout,
                 range_info,
                 supports_snap,
+                dial_context,
             } => {
                 self.state.on_session_activated(SessionActivation {
                     peer: peer_id,
@@ -162,6 +166,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
                     messages,
                     status,
                     direction,
+                    dial_context,
                 })
             }
             SessionEvent::AlreadyConnected { peer_id, remote_addr, direction } => {
@@ -247,8 +252,9 @@ impl<N: NetworkPrimitives> Swarm<N> {
     /// Hook for actions pulled from the state
     fn on_state_action(&mut self, event: StateAction<N>) -> Option<SwarmEvent<N>> {
         match event {
-            StateAction::Connect { remote_addr, peer_id } => {
-                if self.dial_outbound(remote_addr, peer_id) {
+            StateAction::Connect { remote_addr, peer_id, permit } => {
+                let _ = remote_addr;
+                if self.dial_outbound(*permit) {
                     return Some(SwarmEvent::OutgoingTcpConnection { remote_addr, peer_id })
                 }
             }
@@ -434,6 +440,8 @@ pub(crate) enum SwarmEvent<N: NetworkPrimitives = EthNetworkPrimitives> {
         messages: PeerRequestSender<PeerRequest<N>>,
         status: Arc<UnifiedStatus>,
         direction: Direction,
+        /// Dial authorization context for outbound sessions.
+        dial_context: Option<reth_network_api::DialContext>,
     },
     SessionClosed {
         peer_id: PeerId,

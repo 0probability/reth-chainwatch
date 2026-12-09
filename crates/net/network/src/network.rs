@@ -1,6 +1,13 @@
 use crate::{
-    config::NetworkMode, message::PeerMessage, protocol::RlpxSubProtocol,
-    swarm::NetworkConnectionState, transactions::TransactionsHandle, FetchClient,
+    config::NetworkMode,
+    dial_authorizer::{DialAuthorizationError, DialAuthorizer, DialPermit},
+    dial_revocation::DialGenerationRevocation,
+    shutdown_signal::ShutdownSignal,
+    message::PeerMessage,
+    protocol::RlpxSubProtocol,
+    swarm::NetworkConnectionState,
+    transactions::TransactionsHandle,
+    FetchClient,
 };
 use alloy_primitives::B256;
 use enr::Enr;
@@ -33,10 +40,13 @@ use std::{
     },
 };
 use tokio::sync::{
-    mpsc::{self, UnboundedSender},
-    oneshot,
+    mpsc::{self, error::TrySendError, Sender, UnboundedSender},
+    oneshot, watch,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
+
+/// Capacity of the normal network-manager command queue.
+pub const NETWORK_HANDLE_CHANNEL_CAPACITY: usize = 256;
 
 /// A _shareable_ network frontend. Used to interact with the network.
 ///
@@ -55,7 +65,10 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
     pub(crate) fn new(
         num_active_peers: Arc<AtomicUsize>,
         listener_address: Arc<Mutex<SocketAddr>>,
-        to_manager_tx: UnboundedSender<NetworkHandleMessage<N>>,
+        to_manager_tx: Sender<NetworkHandleMessage<N>>,
+        dial_authorizer: Arc<dyn DialAuthorizer>,
+        dial_revocation: Arc<DialGenerationRevocation>,
+        shutdown: Arc<ShutdownSignal>,
         secret_key: SecretKey,
         local_peer_id: PeerId,
         peers: PeersHandle,
@@ -70,6 +83,9 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
         let inner = NetworkInner {
             num_active_peers,
             to_manager_tx,
+            dial_authorizer,
+            dial_revocation,
+            shutdown,
             listener_address,
             secret_key,
             local_peer_id,
@@ -93,18 +109,34 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
         &self.inner.local_peer_id
     }
 
-    fn manager(&self) -> &UnboundedSender<NetworkHandleMessage<N>> {
-        &self.inner.to_manager_tx
-    }
-
     /// Returns the mode of the network, either pow, or pos
     pub fn mode(&self) -> &NetworkMode {
         &self.inner.network_mode
     }
 
-    /// Sends a [`NetworkHandleMessage`] to the manager
+    /// Sends a [`NetworkHandleMessage`] to the manager.
+    ///
+    /// The normal command queue is bounded. Full-queue drops are logged and counted; security
+    /// signals (shutdown, revocation) use their own atomic paths instead.
     pub(crate) fn send_message(&self, msg: NetworkHandleMessage<N>) {
-        let _ = self.inner.to_manager_tx.send(msg);
+        let _ = self.try_send_message(msg);
+    }
+
+    fn try_send_message(&self, msg: NetworkHandleMessage<N>) -> Result<(), ()> {
+        match self.inner.to_manager_tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                metrics::counter!("network_handle_messages_dropped_total", "reason" => "full")
+                    .increment(1);
+                tracing::warn!(target: "net", "network manager command queue full");
+                Err(())
+            }
+            Err(TrySendError::Closed(_)) => {
+                metrics::counter!("network_handle_messages_dropped_total", "reason" => "closed")
+                    .increment(1);
+                Err(())
+            }
+        }
     }
 
     /// Update the status of the node.
@@ -170,18 +202,28 @@ impl<N: NetworkPrimitives> NetworkHandle<N> {
     /// Returns `None` if no transaction task is installed.
     pub async fn transactions_handle(&self) -> Option<TransactionsHandle<N>> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetTransactionsHandle(tx));
-        rx.await.unwrap()
+        self.send_message(NetworkHandleMessage::GetTransactionsHandle(tx));
+        rx.await.ok().flatten()
     }
 
-    /// Send message to gracefully shutdown node.
+    /// Gracefully shuts the network down.
     ///
-    /// This will disconnect all active and pending sessions and prevent
-    /// new connections to be established.
-    pub async fn shutdown(&self) -> Result<(), oneshot::error::RecvError> {
-        let (tx, rx) = oneshot::channel();
-        self.send_message(NetworkHandleMessage::Shutdown(tx));
-        rx.await
+    /// Shutdown is an atomic signal, not a queued message, so it still works when every command
+    /// queue is saturated. It resolves once the manager performed the shutdown.
+    pub async fn shutdown(&self) -> Result<(), watch::error::RecvError> {
+        self.inner.shutdown.request();
+        self.inner.shutdown.wait().await
+    }
+
+    /// Revokes every authorization whose generation is at or below `generation`.
+    ///
+    /// The high-water mark is updated synchronously and can never be lost, even when both command
+    /// queues are saturated: it is an atomic store, not a queued message. The manager observes it
+    /// level-triggered on its next poll and cancels queued, pending and active dials.
+    ///
+    /// A permit that has already passed the final TCP gate cannot retract an in-flight SYN.
+    pub fn revoke_dial_generation(&self, generation: u64) {
+        self.inner.dial_revocation.revoke(generation);
     }
 
     /// Set network connection state to Active.
@@ -246,7 +288,7 @@ impl<N: NetworkPrimitives> NetworkEventListenerProvider for NetworkHandle<N> {
 
     fn discovery_listener(&self) -> UnboundedReceiverStream<DiscoveryEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let _ = self.manager().send(NetworkHandleMessage::DiscoveryListener(tx));
+        self.send_message(NetworkHandleMessage::DiscoveryListener(tx));
         UnboundedReceiverStream::new(rx)
     }
 }
@@ -361,25 +403,25 @@ impl<N: NetworkPrimitives> Peers for NetworkHandle<N> {
 
     async fn get_peers_by_kind(&self, kind: PeerKind) -> Result<Vec<PeerInfo>, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetPeerInfosByPeerKind(kind, tx));
+        self.send_message(NetworkHandleMessage::GetPeerInfosByPeerKind(kind, tx));
         Ok(rx.await?)
     }
 
     async fn get_all_peers(&self) -> Result<Vec<PeerInfo>, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetPeerInfos(tx));
+        self.send_message(NetworkHandleMessage::GetPeerInfos(tx));
         Ok(rx.await?)
     }
 
     async fn get_peer_by_id(&self, peer_id: PeerId) -> Result<Option<PeerInfo>, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetPeerInfoById(peer_id, tx));
+        self.send_message(NetworkHandleMessage::GetPeerInfoById(peer_id, tx));
         Ok(rx.await?)
     }
 
     async fn get_peers_by_id(&self, peer_ids: Vec<PeerId>) -> Result<Vec<PeerInfo>, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetPeerInfosByIds(peer_ids, tx));
+        self.send_message(NetworkHandleMessage::GetPeerInfosByIds(peer_ids, tx));
         Ok(rx.await?)
     }
 
@@ -438,8 +480,48 @@ impl<N: NetworkPrimitives> Peers for NetworkHandle<N> {
 
     async fn reputation_by_id(&self, peer_id: PeerId) -> Result<Option<Reputation>, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetReputationById(peer_id, tx));
+        self.send_message(NetworkHandleMessage::GetReputationById(peer_id, tx));
         Ok(rx.await?)
+    }
+}
+
+impl<N: NetworkPrimitives> NetworkHandle<N> {
+    /// Connects to a peer through the installed [`DialAuthorizer`].
+    ///
+    /// This is the only public connect API that can initiate an outbound dial. The legacy
+    /// [`Peers::connect_peer`] and [`Peers::connect_peer_kind`] methods are rejected by the
+    /// manager.
+    pub fn connect_peer_authorized(
+        &self,
+        peer_id: PeerId,
+        tcp_addr: SocketAddr,
+    ) -> Result<(), DialAuthorizationError> {
+        self.connect_peer_kind_authorized(peer_id, PeerKind::Static, tcp_addr)
+    }
+
+    /// Connects to a peer with the given kind through the installed [`DialAuthorizer`].
+    pub fn connect_peer_kind_authorized(
+        &self,
+        peer_id: PeerId,
+        kind: PeerKind,
+        tcp_addr: SocketAddr,
+    ) -> Result<(), DialAuthorizationError> {
+        let ticket = crate::dial_authorizer::mint_dial_ticket();
+        let context = self
+            .inner
+            .dial_authorizer
+            .issue(ticket, peer_id, tcp_addr)
+            .ok_or(DialAuthorizationError::ContextRejected)?;
+        let permit = DialPermit::new(
+            peer_id,
+            tcp_addr,
+            ticket,
+            context,
+            self.inner.dial_authorizer.permit_ttl(),
+            Arc::clone(&self.inner.dial_authorizer),
+        );
+        self.try_send_message(NetworkHandleMessage::ConnectPeerAuthorized { permit, kind })
+            .map_err(|_| DialAuthorizationError::QueueFull)
     }
 }
 
@@ -456,7 +538,7 @@ impl<N: NetworkPrimitives> NetworkInfo for NetworkHandle<N> {
 
     async fn network_status(&self) -> Result<NetworkStatus, NetworkError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::GetStatus(tx));
+        self.send_message(NetworkHandleMessage::GetStatus(tx));
         rx.await.map_err(Into::into)
     }
 
@@ -521,7 +603,7 @@ impl<N: NetworkPrimitives> BlockDownloaderProvider for NetworkHandle<N> {
 
     async fn fetch_client(&self) -> Result<Self::Client, oneshot::error::RecvError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.manager().send(NetworkHandleMessage::FetchClient(tx));
+        self.send_message(NetworkHandleMessage::FetchClient(tx));
         rx.await
     }
 }
@@ -531,7 +613,13 @@ struct NetworkInner<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// Number of active peer sessions the node's currently handling.
     num_active_peers: Arc<AtomicUsize>,
     /// Sender half of the message channel to the [`crate::NetworkManager`].
-    to_manager_tx: UnboundedSender<NetworkHandleMessage<N>>,
+    to_manager_tx: Sender<NetworkHandleMessage<N>>,
+    /// The single installed outbound dial authorizer.
+    dial_authorizer: Arc<dyn DialAuthorizer>,
+    /// Shared monotonic generation revocation mark.
+    dial_revocation: Arc<DialGenerationRevocation>,
+    /// Shared non-lossy shutdown signal.
+    shutdown: Arc<ShutdownSignal>,
     /// The local address that accepts incoming connections.
     listener_address: Arc<Mutex<SocketAddr>>,
     /// The secret key used for authenticating sessions.
@@ -650,8 +738,6 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     GetReputationById(PeerId, oneshot::Sender<Option<Reputation>>),
     /// Retrieves the `TransactionsHandle` via a oneshot sender.
     GetTransactionsHandle(oneshot::Sender<Option<TransactionsHandle<N>>>),
-    /// Initiates a graceful shutdown of the network via a oneshot sender.
-    Shutdown(oneshot::Sender<()>),
     /// Sets the network state between hibernation and active.
     SetNetworkState(NetworkConnectionState),
     /// Adds a new listener for `DiscoveryEvent`.
@@ -660,6 +746,13 @@ pub(crate) enum NetworkHandleMessage<N: NetworkPrimitives = EthNetworkPrimitives
     AddRlpxSubProtocol(RlpxSubProtocol),
     /// Connect to the given peer.
     ConnectPeer(PeerId, PeerKind, PeerAddr),
+    /// Connect to the given peer using a one-shot authorization permit.
+    ConnectPeerAuthorized {
+        /// The one-shot authorization.
+        permit: DialPermit,
+        /// The peer kind to record.
+        kind: PeerKind,
+    },
     /// Message to update the node's advertised block range information.
     InternalBlockRangeUpdate(BlockRangeUpdate),
 }

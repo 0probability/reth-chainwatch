@@ -329,9 +329,13 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         self.peers_manager.add_requested_peer(peer_id, kind, addr)
     }
 
-    /// Connects a peer and its address with the given kind
-    pub(crate) fn add_and_connect(&mut self, peer_id: PeerId, kind: PeerKind, addr: PeerAddr) {
-        self.peers_manager.add_and_connect_kind(peer_id, kind, addr, None)
+    /// Connects a peer using an already-issued permit.
+    pub(crate) fn add_and_connect_permit(
+        &mut self,
+        permit: crate::dial_authorizer::DialPermit,
+        kind: PeerKind,
+    ) {
+        self.peers_manager.add_and_connect_permit(permit, kind, None)
     }
 
     /// Removes a peer and its address with the given kind from the peerset.
@@ -372,8 +376,12 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     /// Event hook for new actions derived from the peer management set.
     fn on_peer_action(&mut self, action: PeerAction) {
         match action {
-            PeerAction::Connect { peer_id, remote_addr } => {
-                self.queued_messages.push_back(StateAction::Connect { peer_id, remote_addr });
+            PeerAction::Connect { peer_id, remote_addr, permit } => {
+                self.queued_messages.push_back(StateAction::Connect {
+                    peer_id,
+                    remote_addr,
+                    permit,
+                });
             }
             PeerAction::Disconnect { peer_id, reason } => {
                 self.state_fetcher.on_pending_disconnect(&peer_id);
@@ -517,6 +525,24 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         }
     }
 
+    /// Removes queued state actions bound to a revoked dial generation.
+    pub(crate) fn revoke_dial_generation(&mut self, generation: u64) {
+        let mut cancelled = Vec::new();
+        self.queued_messages.retain(|action| {
+            if let StateAction::Connect { peer_id, permit, .. } = action &&
+                crate::dial_revocation::generation_revoked(permit.generation(), generation)
+            {
+                cancelled.push(*peer_id);
+                return false
+            }
+            true
+        });
+        for peer_id in cancelled {
+            self.peers_manager.cancel_pending_out(peer_id);
+        }
+        self.peers_manager.revoke_dial_generation(generation);
+    }
+
     /// Advances the state
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StateAction<N>> {
         loop {
@@ -651,7 +677,11 @@ pub(crate) enum StateAction<N: NetworkPrimitives> {
         hashes: NewBlockHashes,
     },
     /// Create a new connection to the given node.
-    Connect { remote_addr: SocketAddr, peer_id: PeerId },
+    Connect {
+        remote_addr: SocketAddr,
+        peer_id: PeerId,
+        permit: Box<crate::dial_authorizer::DialPermit>,
+    },
     /// Disconnect an existing connection
     Disconnect {
         peer_id: PeerId,
@@ -773,5 +803,31 @@ mod tests {
         let resp = client.get_block_bodies(vec![B256::random()]).await;
         assert!(resp.is_err());
         assert_eq!(resp.unwrap_err(), RequestError::ConnectionDropped);
+    }
+
+    #[tokio::test]
+    async fn revoke_dial_generation_removes_state_actions_and_releases_peer() {
+        let mut state = state();
+        let peer_id = PeerId::random();
+        let addr: std::net::SocketAddr = "127.0.0.1:30303".parse().unwrap();
+        state.peers_manager.add_and_connect_kind(
+            peer_id,
+            reth_network_types::PeerKind::Basic,
+            reth_network_types::PeerAddr::from_tcp(addr),
+            None,
+        );
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(
+            reth_network_api::DialContext { generation: 3, ..Default::default() },
+        ));
+        let permit = authorizer.mint_permit(peer_id, addr);
+        state.queued_messages.push_back(crate::state::StateAction::Connect {
+            peer_id,
+            remote_addr: addr,
+            permit: Box::new(permit),
+        });
+
+        state.revoke_dial_generation(3);
+        assert!(state.queued_messages.is_empty());
+        assert_eq!(state.peers_manager.num_pending_outbound_connections(), 0);
     }
 }

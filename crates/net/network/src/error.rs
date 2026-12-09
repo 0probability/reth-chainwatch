@@ -63,6 +63,9 @@ pub enum NetworkError {
     /// See also [`DnsResolver`](reth_dns_discovery::DnsResolver::from_system_conf)
     #[error("failed to configure DNS resolver: {0}")]
     DnsResolver(#[from] NetError),
+    /// Secure Chainwatch mode was enabled without a restrictive dial authorizer.
+    #[error("chainwatch secure mode requires a restrictive dial authorizer")]
+    DialAuthorizerNotInstalled,
 }
 
 impl NetworkError {
@@ -262,7 +265,7 @@ impl SessionError for PendingSessionHandshakeError {
             // A peer that announces someone else's node id is broken or hostile, and its discovery
             // record cannot be trusted to point at a usable peer.
             Self::UnexpectedHandshakeIdentity(_) => true,
-            Self::Timeout | Self::UnsupportedExtraCapability => false,
+            Self::Timeout | Self::UnsupportedExtraCapability | Self::DialAuthorization(_) => false,
         }
     }
 
@@ -280,7 +283,7 @@ impl SessionError for PendingSessionHandshakeError {
                     ECIESErrorImpl::Secp256k1(_) |
                     ECIESErrorImpl::InvalidHandshake { .. }
             ),
-            Self::Timeout => false,
+            Self::Timeout | Self::DialAuthorization(_) => false,
             Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => true,
         }
     }
@@ -288,7 +291,7 @@ impl SessionError for PendingSessionHandshakeError {
     fn should_backoff(&self) -> Option<BackoffKind> {
         match self {
             Self::Eth(eth) => eth.should_backoff(),
-            Self::Ecies(_) => Some(BackoffKind::Low),
+            Self::Ecies(_) | Self::DialAuthorization(_) => Some(BackoffKind::Low),
             Self::Timeout => Some(BackoffKind::Medium),
             Self::UnsupportedExtraCapability | Self::UnexpectedHandshakeIdentity(_) => {
                 Some(BackoffKind::High)
