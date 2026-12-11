@@ -33,6 +33,7 @@ use crate::{
     network::{NetworkHandle, NetworkHandleMessage},
     peers::{BackoffReason, PeersManager},
     poll_nested_stream_with_budget,
+    privacy::RedactedEndpoint,
     protocol::IntoRlpxSubProtocol,
     required_block_filter::RequiredBlockFilter,
     session::SessionManager,
@@ -275,6 +276,8 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             discard_full_transactions,
             dial_authorizer,
             secure_dial_authorizer,
+            ingress_budget,
+            eth_decode_limit,
             required_block_hashes,
         } = config;
 
@@ -282,6 +285,14 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         // hand-assembled `NetworkConfig` must not slip a permissive authorizer into secure mode.
         if secure_dial_authorizer && dial_authorizer.is_permissive() {
             return Err(NetworkError::DialAuthorizerNotInstalled)
+        }
+        // Defensive: secure mode must never run without the approved global resource limits.
+        if secure_dial_authorizer &&
+            (ingress_budget.max() != crate::ingress_limits::CHAINWATCH_INGRESS_BUDGET_BYTES ||
+                eth_decode_limit.max() != crate::ingress_limits::CHAINWATCH_ETH_DECODE_LIMIT ||
+                eth_max_message_size != crate::ingress_limits::CHAINWATCH_ETH_MAX_MESSAGE_SIZE)
+        {
+            return Err(NetworkError::InsecureResourceLimits)
         }
 
         let peers_manager =
@@ -343,6 +354,8 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             eth_max_message_size,
             discard_full_transactions,
             Arc::clone(&dial_authorizer),
+            Arc::clone(&ingress_budget),
+            Arc::clone(&eth_decode_limit),
             network_mode.is_stake(),
         );
 
@@ -885,13 +898,13 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         match event {
             SwarmEvent::ValidMessage { peer_id, message } => self.on_peer_message(peer_id, message),
             SwarmEvent::TcpListenerClosed { remote_addr } => {
-                trace!(target: "net", ?remote_addr, "TCP listener closed.");
+                trace!(target: "net", endpoint=%RedactedEndpoint::new(remote_addr), "TCP listener closed.");
             }
             SwarmEvent::TcpListenerError(err) => {
                 trace!(target: "net", %err, "TCP connection error.");
             }
             SwarmEvent::IncomingTcpConnection { remote_addr, session_id } => {
-                trace!(target: "net", ?session_id, ?remote_addr, "Incoming connection");
+                trace!(target: "net", ?session_id, endpoint=%RedactedEndpoint::new(remote_addr), "Incoming connection");
                 self.metrics.total_incoming_connections.increment(1);
                 self.update_pending_connection_metrics();
                 self.metrics
@@ -899,7 +912,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     .set(self.swarm.peers().num_inbound_connections() as f64);
             }
             SwarmEvent::OutgoingTcpConnection { remote_addr, peer_id } => {
-                trace!(target: "net", ?remote_addr, ?peer_id, "Starting outbound connection.");
+                trace!(target: "net", endpoint=%RedactedEndpoint::new(remote_addr), ?peer_id, "Starting outbound connection.");
                 self.metrics.total_outgoing_connections.increment(1);
                 self.update_pending_connection_metrics()
             }
@@ -923,7 +936,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                     ?peer_id,
                     ?total_active,
                     kind=%direction,
-                    peer_enode=%NodeRecord::new(remote_addr, peer_id),
+                    endpoint=%RedactedEndpoint::new(remote_addr),
                     "Session established"
                 );
 
@@ -1614,6 +1627,27 @@ mod tests {
         .build(NoopProvider::default());
         assert!(config.discard_full_transactions);
         assert!(NetworkManager::new(config).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn secure_profile_rejects_weakened_resource_limits() {
+        let authorizer = Arc::new(crate::test_utils::TestDialAuthorizer::new(auth_context(1)));
+        let mut config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .chainwatch_p2p_security(authorizer)
+        .build(NoopProvider::default());
+        // Hand-assembled tampering: secure flag stays, the budget is widened.
+        config.ingress_budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(
+            1024 * 1024 * 1024,
+        ));
+        assert!(matches!(
+            NetworkManager::new(config).await,
+            Err(NetworkError::InsecureResourceLimits)
+        ));
     }
 
     #[tokio::test]

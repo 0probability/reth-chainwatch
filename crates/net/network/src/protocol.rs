@@ -2,7 +2,6 @@
 //!
 //! See also <https://github.com/ethereum/devp2p/blob/master/README.md>
 
-use alloy_primitives::bytes::BytesMut;
 use futures::Stream;
 use reth_eth_wire::{
     capability::SharedCapabilities,
@@ -45,7 +44,13 @@ pub trait ConnectionHandler: Send + Sync + 'static {
     /// The connection that yields messages to send to the remote.
     ///
     /// The connection will be closed when this stream resolves.
-    type Connection: Stream<Item = BytesMut> + Send + 'static;
+    ///
+    /// Each item is a [`BudgetedFrame`](reth_ecies::ingress::BudgetedFrame) that owns the global
+    /// inbound reservation covering its allocation. Keep the frame alive while reading its bytes
+    /// (`frame.bytes()`, `&frame[..]`, `AsRef<[u8]>`, [`std::io::Read`]); decoded protocol
+    /// messages own their data, so the frame can be dropped once decoding completes. The frame
+    /// is not `Clone` and exposes no owned byte view, so the reservation cannot be left behind.
+    type Connection: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static;
 
     /// Returns the protocol to announce when the `RLPx` connection will be established.
     ///
@@ -226,7 +231,7 @@ pub(crate) trait DynConnectionHandler: Send + Sync + 'static {
         direction: Direction,
         peer_id: PeerId,
         conn: ProtocolConnection,
-    ) -> Pin<Box<dyn Stream<Item = BytesMut> + Send + 'static>>;
+    ) -> Pin<Box<dyn Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static>>;
 }
 
 impl<T: ConnectionHandler> DynConnectionHandler for T {
@@ -252,7 +257,7 @@ impl<T: ConnectionHandler> DynConnectionHandler for T {
         direction: Direction,
         peer_id: PeerId,
         conn: ProtocolConnection,
-    ) -> Pin<Box<dyn Stream<Item = BytesMut> + Send + 'static>> {
+    ) -> Pin<Box<dyn Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static>> {
         Box::pin(T::into_connection(*self, direction, peer_id, conn))
     }
 }

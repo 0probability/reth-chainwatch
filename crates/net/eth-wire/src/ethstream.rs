@@ -7,12 +7,13 @@
 use crate::{
     errors::{EthHandshakeError, EthStreamError},
     handshake::EthereumEthHandshake,
+    ingress::DecodeLimiter,
     message::{EthBroadcastMessage, MessageError, MAX_MESSAGE_SIZE, TX_MEMORY_BUDGET_MULTIPLIER},
     p2pstream::HANDSHAKE_TIMEOUT,
     CanDisconnect, DisconnectReason, EthMessage, EthNetworkPrimitives, EthVersion, ProtocolMessage,
     UnifiedStatus,
 };
-use alloy_primitives::bytes::{Bytes, BytesMut};
+use alloy_primitives::bytes::Bytes;
 use alloy_rlp::{Decodable, Header};
 use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
@@ -22,6 +23,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -52,7 +54,7 @@ impl<S> UnauthedEthStream<S> {
 
 impl<S, E> UnauthedEthStream<S>
 where
-    S: Stream<Item = Result<BytesMut, E>> + CanDisconnect<Bytes> + Send,
+    S: Stream<Item = Result<reth_ecies::ingress::BudgetedFrame, E>> + CanDisconnect<Bytes> + Send,
     EthStreamError: From<E> + From<<S as Sink<Bytes>>::Error>,
 {
     /// Consumes the [`UnauthedEthStream`] and returns an [`EthStream`] after the `Status`
@@ -168,7 +170,7 @@ where
     /// A response is only decoded if it answers a request sent through [`Self::encode_message`]
     /// and carries at most as many items as that request asked for, see
     /// [`EthStreamError::UnsolicitedResponse`] and [`EthStreamError::ResponseExceedsRequest`].
-    pub fn decode_message(&mut self, bytes: BytesMut) -> Result<EthMessage<N>, EthStreamError> {
+    pub fn decode_message(&mut self, bytes: &[u8]) -> Result<EthMessage<N>, EthStreamError> {
         match self.decode_message_optional(bytes)? {
             Some(message) => Ok(message),
             None => Err(EthStreamError::UnsupportedMessage {
@@ -181,7 +183,7 @@ where
     /// intentionally discarded before transaction decoding.
     pub fn decode_message_optional(
         &mut self,
-        bytes: BytesMut,
+        mut bytes: &[u8],
     ) -> Result<Option<EthMessage<N>>, EthStreamError> {
         if bytes.len() > self.max_message_size {
             return Err(EthStreamError::MessageTooBig(bytes.len()));
@@ -203,11 +205,11 @@ where
             return Ok(None);
         }
 
-        self.take_pending_response(&bytes)?;
+        self.take_pending_response(bytes)?;
 
         let msg = match ProtocolMessage::decode_message_with_tx_memory_budget(
             self.version,
-            &mut bytes.as_ref(),
+            &mut bytes,
             self.max_message_size * TX_MEMORY_BUDGET_MULTIPLIER,
         ) {
             Ok(m) => m,
@@ -305,6 +307,8 @@ where
 pub struct EthStream<S, N = EthNetworkPrimitives> {
     /// Eth-specific logic
     eth: EthStreamInner<N>,
+    /// Optional global limit on concurrent ETH decodes.
+    decode_limiter: Option<Arc<DecodeLimiter>>,
     #[pin]
     inner: S,
 }
@@ -324,7 +328,19 @@ impl<S, N: NetworkPrimitives> EthStream<S, N> {
         inner: S,
         max_message_size: usize,
     ) -> Self {
-        Self { eth: EthStreamInner::with_max_message_size(version, max_message_size), inner }
+        Self {
+            eth: EthStreamInner::with_max_message_size(version, max_message_size),
+            decode_limiter: None,
+            inner,
+        }
+    }
+
+    /// Installs the global ETH decode limiter.
+    ///
+    /// A decode only proceeds while it holds a slot; when all slots are busy the stream parks
+    /// instead of queueing work.
+    pub fn set_decode_limiter(&mut self, limiter: Arc<DecodeLimiter>) {
+        self.decode_limiter = Some(limiter);
     }
 
     /// Returns the eth version.
@@ -390,7 +406,7 @@ where
 
 impl<S, E, N> Stream for EthStream<S, N>
 where
-    S: Stream<Item = Result<BytesMut, E>> + Unpin,
+    S: Stream<Item = Result<reth_ecies::ingress::BudgetedFrame, E>> + Unpin,
     EthStreamError: From<E>,
     N: NetworkPrimitives,
 {
@@ -404,11 +420,24 @@ where
         for _ in 0..MAX_DISCARDED_TRANSACTIONS_PER_POLL {
             let res = ready!(this.inner.as_mut().poll_next(cx));
             match res {
-                Some(Ok(bytes)) => match this.eth.decode_message_optional(bytes) {
-                    Ok(Some(message)) => return Poll::Ready(Some(Ok(message))),
-                    Ok(None) => {}
-                    Err(err) => return Poll::Ready(Some(Err(err))),
-                },
+                Some(Ok(bytes)) => {
+                    // Hold a global decode slot only for the synchronous decode. A saturated
+                    // limiter parks here; the bytes are already bounded by the ingress budget.
+                    let _permit = match this.decode_limiter {
+                        Some(limiter) => match limiter.poll_acquire(cx) {
+                            Poll::Ready(permit) => Some(permit),
+                            Poll::Pending => return Poll::Pending,
+                        },
+                        None => None,
+                    };
+                    // The budgeted frame stays alive (and charged) for the whole decode; the
+                    // decoded message owns its data.
+                    match this.eth.decode_message_optional(&bytes) {
+                        Ok(Some(message)) => return Poll::Ready(Some(Ok(message))),
+                        Ok(None) => {}
+                        Err(err) => return Poll::Ready(Some(Err(err))),
+                    }
+                }
                 Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
                 None => return Poll::Ready(None),
             }
@@ -600,6 +629,7 @@ mod tests {
         p2pstream::UnauthedP2PStream,
         BlockAccessLists, BlockBodies, BlockHeaders, Cells, EthMessage, EthMessageID, EthStream,
         EthVersion, GetBlockAccessLists, GetBlockBodies, GetCells, GetReceipts70,
+        eth_snap::UnbudgetedStream,
         HelloMessageWithProtocols, NewPooledTransactionHashes68, PassthroughCodec,
         ProtocolMessage, ProtocolVersion, Receipts70, Status, StatusMessage,
     };
@@ -646,7 +676,7 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
-            let (_, their_status) = UnauthedEthStream::new(stream)
+            let (_, their_status) = UnauthedEthStream::new(UnbudgetedStream(stream))
                 .handshake::<EthNetworkPrimitives>(status_clone, fork_filter_clone)
                 .await
                 .unwrap();
@@ -659,7 +689,7 @@ mod tests {
         let sink = PassthroughCodec::default().framed(outgoing);
 
         // try to connect
-        let (_, their_status) = UnauthedEthStream::new(sink)
+        let (_, their_status) = UnauthedEthStream::new(UnbudgetedStream(sink))
             .handshake::<EthNetworkPrimitives>(unified_status, fork_filter)
             .await
             .unwrap();
@@ -696,7 +726,7 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
-            let (_, their_status) = UnauthedEthStream::new(stream)
+            let (_, their_status) = UnauthedEthStream::new(UnbudgetedStream(stream))
                 .handshake::<EthNetworkPrimitives>(status_clone, fork_filter_clone)
                 .await
                 .unwrap();
@@ -709,7 +739,7 @@ mod tests {
         let sink = PassthroughCodec::default().framed(outgoing);
 
         // try to connect
-        let (_, their_status) = UnauthedEthStream::new(sink)
+        let (_, their_status) = UnauthedEthStream::new(UnbudgetedStream(sink))
             .handshake::<EthNetworkPrimitives>(unified_status, fork_filter)
             .await
             .unwrap();
@@ -746,7 +776,7 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
-            let handshake_res = UnauthedEthStream::new(stream)
+            let handshake_res = UnauthedEthStream::new(UnbudgetedStream(stream))
                 .handshake::<EthNetworkPrimitives>(status_clone, fork_filter_clone)
                 .await;
 
@@ -763,7 +793,7 @@ mod tests {
         let sink = PassthroughCodec::default().framed(outgoing);
 
         // try to connect
-        let handshake_res = UnauthedEthStream::new(sink)
+        let handshake_res = UnauthedEthStream::new(UnbudgetedStream(sink))
             .handshake::<EthNetworkPrimitives>(unified_status, fork_filter)
             .await;
 
@@ -796,7 +826,8 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
-            let mut stream = EthStream::new(EthVersion::Eth67, stream);
+            let mut stream =
+                EthStream::new(EthVersion::Eth67, UnbudgetedStream(stream));
 
             // use the stream to get the next message
             let message = stream.next().await.unwrap().unwrap();
@@ -831,7 +862,8 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
-            let mut stream = EthStream::new(EthVersion::Eth67, stream);
+            let mut stream =
+                EthStream::new(EthVersion::Eth67, UnbudgetedStream(stream));
 
             // use the stream to get the next message
             let message = stream.next().await.unwrap().unwrap();
@@ -967,7 +999,7 @@ mod tests {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = PassthroughCodec::default().framed(incoming);
-            let (_, their_status) = UnauthedEthStream::new(stream)
+            let (_, their_status) = UnauthedEthStream::new(UnbudgetedStream(stream))
                 .handshake::<EthNetworkPrimitives>(status_clone, fork_filter_clone)
                 .await
                 .unwrap();
@@ -980,7 +1012,7 @@ mod tests {
         let sink = PassthroughCodec::default().framed(outgoing);
 
         // try to connect
-        let handshake_result = UnauthedEthStream::new(sink)
+        let handshake_result = UnauthedEthStream::new(UnbudgetedStream(sink))
             .handshake_with_timeout::<EthNetworkPrimitives>(
                 unified_status,
                 fork_filter,
@@ -1096,7 +1128,7 @@ mod tests {
     fn unsolicited_response_is_rejected() {
         let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
 
-        let err = eth.decode_message(encode(block_access_lists(7, 1))).unwrap_err();
+        let err = eth.decode_message(&encode(block_access_lists(7, 1))).unwrap_err();
         assert!(matches!(
             err,
             EthStreamError::UnsolicitedResponse {
@@ -1113,9 +1145,9 @@ mod tests {
         eth.encode_message(get_block_access_lists(7, 2)).unwrap();
 
         let response = block_access_lists(7, 2);
-        assert_eq!(eth.decode_message(encode(response.clone())).unwrap(), response);
+        assert_eq!(eth.decode_message(&encode(response.clone())).unwrap(), response);
         assert!(matches!(
-            eth.decode_message(encode(response)).unwrap_err(),
+            eth.decode_message(&encode(response)).unwrap_err(),
             EthStreamError::UnsolicitedResponse {
                 message_id: EthMessageID::BlockAccessLists,
                 request_id: 7
@@ -1128,7 +1160,7 @@ mod tests {
         let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth71);
         eth.encode_message(get_block_access_lists(7, 2)).unwrap();
 
-        let err = eth.decode_message(encode(block_access_lists(7, 3))).unwrap_err();
+        let err = eth.decode_message(&encode(block_access_lists(7, 3))).unwrap_err();
         assert!(matches!(
             err,
             EthStreamError::ResponseExceedsRequest {
@@ -1154,7 +1186,7 @@ mod tests {
             message: BlockHeaders(Vec::new()),
         });
         assert!(matches!(
-            eth.decode_message(encode(response)).unwrap_err(),
+            eth.decode_message(&encode(response)).unwrap_err(),
             EthStreamError::UnsolicitedResponse {
                 message_id: EthMessageID::BlockHeaders,
                 request_id: 7
@@ -1167,7 +1199,7 @@ mod tests {
             message: BlockBodies(Vec::new()),
         });
         assert!(matches!(
-            eth.decode_message(encode(response)).unwrap_err(),
+            eth.decode_message(&encode(response)).unwrap_err(),
             EthStreamError::UnsolicitedResponse { message_id: EthMessageID::BlockBodies, .. }
         ));
     }
@@ -1195,11 +1227,11 @@ mod tests {
         };
 
         eth.encode_message(request(1)).unwrap();
-        assert_eq!(eth.decode_message(encode(response(1, 1))).unwrap(), response(1, 1));
+        assert_eq!(eth.decode_message(&encode(response(1, 1))).unwrap(), response(1, 1));
 
         eth.encode_message(request(2)).unwrap();
         assert!(matches!(
-            eth.decode_message(encode(response(2, 2))).unwrap_err(),
+            eth.decode_message(&encode(response(2, 2))).unwrap_err(),
             EthStreamError::ResponseExceedsRequest {
                 message_id: EthMessageID::Receipts,
                 request_id: 2,
@@ -1229,12 +1261,12 @@ mod tests {
         };
 
         eth.encode_message(request(1)).unwrap();
-        assert_eq!(eth.decode_message(encode(response(1, 1, 1))).unwrap(), response(1, 1, 1));
+        assert_eq!(eth.decode_message(&encode(response(1, 1, 1))).unwrap(), response(1, 1, 1));
 
         for (request_id, hashes, cells) in [(2, 2, 1), (3, 1, 2)] {
             eth.encode_message(request(request_id)).unwrap();
             assert!(matches!(
-                eth.decode_message(encode(response(request_id, hashes, cells))).unwrap_err(),
+                eth.decode_message(&encode(response(request_id, hashes, cells))).unwrap_err(),
                 EthStreamError::ResponseExceedsRequest {
                     message_id: EthMessageID::Cells,
                     max_items: 1,
@@ -1257,6 +1289,76 @@ mod tests {
         }))
     }
 
+    #[tokio::test]
+    async fn decode_limiter_parks_the_stream_when_all_slots_are_busy() {
+        use crate::ingress::DecodeLimiter;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let mut stream = EthStream::<_, EthNetworkPrimitives>::new(
+                EthVersion::Eth67,
+                UnbudgetedStream(PassthroughCodec::default().framed(incoming)),
+            );
+            // Hold every slot so the reader cannot decode.
+            let limiter = Arc::new(DecodeLimiter::new(1));
+            let held = limiter.try_acquire().unwrap();
+            stream.set_decode_limiter(Arc::clone(&limiter));
+            assert!(futures::poll!(std::pin::Pin::new(&mut stream).next()).is_pending());
+            assert_eq!(limiter.active(), 1);
+            drop(held);
+            let message = std::pin::Pin::new(&mut stream).next().await.unwrap().unwrap();
+            assert!(matches!(message, EthMessage::NewBlockHashes(_)));
+        });
+
+        let outgoing = TcpStream::connect(local_addr).await.unwrap();
+        let mut client = EthStream::new(
+            EthVersion::Eth67,
+            UnbudgetedStream(PassthroughCodec::default().framed(outgoing)),
+        );
+        client
+            .send(EthMessage::<EthNetworkPrimitives>::NewBlockHashes(
+                vec![BlockHashNumber { hash: B256::random(), number: 5 }].into(),
+            ))
+            .await
+            .unwrap();
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn eth_stream_keeps_frame_lease_through_decode_and_releases_after() {
+        use reth_ecies::ingress::{AllocationLease, BudgetedFrame, SharedInboundBudget};
+
+        let budget = std::sync::Arc::new(SharedInboundBudget::new(64));
+        let guard = budget.try_reserve(32).unwrap();
+        let lease = AllocationLease::new(guard);
+
+        let frame = nph_frame();
+        let msg = EthMessage::<EthNetworkPrimitives>::NewPooledTransactionHashes68(
+            NewPooledTransactionHashes68::default(),
+        );
+        let encoded = alloy_rlp::encode(ProtocolMessage::from(msg.clone()));
+        let mut bytes = BytesMut::from(&encoded[..]);
+        bytes[0] = EthMessageID::NewPooledTransactionHashes.to_u8();
+
+        let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(EthVersion::Eth68);
+        let budgeted = BudgetedFrame::new(bytes, lease.clone());
+        // The frame stays charged while the decoder borrows it.
+        let decoded = eth.decode_message_optional(&budgeted).unwrap().unwrap();
+        assert_eq!(budget.used(), 32);
+        assert_eq!(decoded, msg);
+        // Decoded messages own their data; the reservation is released once the frame and the
+        // test's own lease view are both gone.
+        drop(budgeted);
+        assert_eq!(budget.used(), 32, "the test still holds a view");
+        drop(lease);
+        assert_eq!(budget.used(), 0);
+        // `frame` is only here to keep the helper honest about NPH framing.
+        assert!(!frame.is_empty());
+    }
+
     #[test]
     fn full_transactions_are_discarded_before_item_decode() {
         let before = DISCARDED_TRANSACTIONS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1265,7 +1367,7 @@ mod tests {
 
         // The outer list is valid, but the item is not a valid transaction. If item decoding
         // happened this would fail instead of being skipped.
-        assert!(eth.decode_message_optional(transactions_frame(&[0xc1, 0x01])).unwrap().is_none());
+        assert!(eth.decode_message_optional(&transactions_frame(&[0xc1, 0x01])).unwrap().is_none());
         assert!(DISCARDED_TRANSACTIONS.load(std::sync::atomic::Ordering::Relaxed) > before);
     }
 
@@ -1274,9 +1376,9 @@ mod tests {
         for version in [EthVersion::Eth69, EthVersion::Eth70, EthVersion::Eth71] {
             let mut eth = EthStreamInner::<EthNetworkPrimitives>::new(version);
             eth.set_discard_full_transactions(true);
-            assert!(eth.decode_message_optional(transactions_frame(&[0xc0])).unwrap().is_none());
+            assert!(eth.decode_message_optional(&transactions_frame(&[0xc0])).unwrap().is_none());
             assert!(matches!(
-                eth.decode_message_optional(nph_frame()).unwrap(),
+                eth.decode_message_optional(&nph_frame()).unwrap(),
                 Some(EthMessage::NewPooledTransactionHashes68(_))
             ));
         }
@@ -1288,15 +1390,15 @@ mod tests {
         eth.set_discard_full_transactions(true);
 
         assert!(matches!(
-            eth.decode_message_optional(transactions_frame(&[0x01])).unwrap_err(),
+            eth.decode_message_optional(&transactions_frame(&[0x01])).unwrap_err(),
             EthStreamError::InvalidMessage(_)
         ));
         assert!(matches!(
-            eth.decode_message_optional(transactions_frame(&[0xc2, 0x01])).unwrap_err(),
+            eth.decode_message_optional(&transactions_frame(&[0xc2, 0x01])).unwrap_err(),
             EthStreamError::InvalidMessage(_)
         ));
         assert!(matches!(
-            eth.decode_message_optional(transactions_frame(&[0xc0, 0x00])).unwrap_err(),
+            eth.decode_message_optional(&transactions_frame(&[0xc0, 0x00])).unwrap_err(),
             EthStreamError::InvalidMessage(_)
         ));
 
@@ -1307,7 +1409,7 @@ mod tests {
         small.set_discard_full_transactions(true);
         let oversized = vec![EthMessageID::Transactions.to_u8(); 4];
         assert!(matches!(
-            small.decode_message_optional(BytesMut::from(oversized.as_slice())).unwrap_err(),
+            small.decode_message_optional(&BytesMut::from(oversized.as_slice())).unwrap_err(),
             EthStreamError::MessageTooBig(4)
         ));
     }
@@ -1317,7 +1419,12 @@ mod tests {
         let mut frames = vec![transactions_frame(&[0xc0]); MAX_DISCARDED_TRANSACTIONS_PER_POLL];
         frames.push(nph_frame());
 
-        let inner = futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>));
+        let inner = futures::stream::iter(frames.into_iter().map(|frame| {
+            Ok::<_, std::io::Error>(reth_ecies::ingress::BudgetedFrame::new(
+                frame,
+                reth_ecies::ingress::AllocationLease::uncharged(),
+            ))
+        }));
         let mut eth = EthStream::<_, EthNetworkPrimitives>::with_max_message_size(
             EthVersion::Eth71,
             inner,

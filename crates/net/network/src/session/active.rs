@@ -872,7 +872,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
             match this.poll_send_queued(cx) {
                 Ok(sent) => progress |= sent,
                 Err(err) => {
-                    debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to send message");
+                    debug!(target: "net::session", err=%err.redacted(), remote_peer_id=?this.remote_peer_id, "failed to send message");
                     // notify the manager
                     return this.close_on_error(err, cx)
                 }
@@ -966,7 +966,7 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
                                 }
                             }
                             Err(err) => {
-                                debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to receive message");
+                                debug!(target: "net::session", err=%err.redacted(), remote_peer_id=?this.remote_peer_id, "failed to receive message");
                                 if err.is_protocol_breach() {
                                     this.on_bad_message();
                                     return this.try_disconnect(DisconnectReason::ProtocolBreach, cx)
@@ -1028,13 +1028,13 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
         // everything buffered during this poll. This also resumes a flush that returned pending
         // on an earlier poll; a no-op if nothing is buffered.
         if let Err(err) = this.poll_send_queued(cx) {
-            debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to send message");
+            debug!(target: "net::session", err=%err.redacted(), remote_peer_id=?this.remote_peer_id, "failed to send message");
             return this.close_on_error(err, cx)
         }
         match this.conn.poll_flush_unpin(cx) {
             Poll::Pending | Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(err)) => {
-                debug!(target: "net::session", %err, remote_peer_id=?this.remote_peer_id, "failed to flush connection");
+                debug!(target: "net::session", err=%err.redacted(), remote_peer_id=?this.remote_peer_id, "failed to flush connection");
                 return this.close_on_error(err, cx)
             }
         }
@@ -1434,6 +1434,8 @@ mod tests {
                 self.status,
                 self.fork_filter.clone(),
                 Default::default(),
+        Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+        Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
             ));
 
             let mut stream = ReceiverStream::new(pending_sessions_rx);

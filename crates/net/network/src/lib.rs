@@ -127,6 +127,8 @@ pub mod cache;
 pub mod config;
 pub mod dial_authorizer;
 pub mod dial_revocation;
+pub mod ingress_limits;
+pub mod privacy;
 pub mod shutdown_signal;
 pub mod error;
 pub mod eth_requests;

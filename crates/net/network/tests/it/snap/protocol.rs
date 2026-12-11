@@ -1,7 +1,7 @@
 //! A minimal, inert `RLPx` satellite sub-protocol for tests that need a peer to negotiate an
 //! extra capability without any real protocol behavior.
 
-use alloy_primitives::{bytes::BytesMut, B256};
+use alloy_primitives::B256;
 use futures::Stream;
 use reth_eth_wire::{
     capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
@@ -81,7 +81,7 @@ impl ConnectionHandler for InertProtocolHandler {
 pub(super) struct InertConnection(ProtocolConnection);
 
 impl Stream for InertConnection {
-    type Item = BytesMut;
+    type Item = reth_ecies::ingress::BudgetedFrame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Pin::new(&mut self.get_mut().0).poll_next(cx)

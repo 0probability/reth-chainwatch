@@ -27,6 +27,14 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::multiplex::proto::{PingPongProtoMessage, PingPongProtoMessageKind};
 
+/// Wraps outbound test bytes with an uncharged lease: no global inbound budget is installed.
+fn unbudgeted(bytes: BytesMut) -> reth_ecies::ingress::BudgetedFrame {
+    reth_ecies::ingress::BudgetedFrame::new(
+        bytes,
+        reth_ecies::ingress::AllocationLease::uncharged(),
+    )
+}
+
 /// A simple Rlpx subprotocol that sends pings and pongs
 mod proto {
     use super::*;
@@ -235,12 +243,12 @@ struct PingPongProtoConnection {
 }
 
 impl Stream for PingPongProtoConnection {
-    type Item = BytesMut;
+    type Item = reth_ecies::ingress::BudgetedFrame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(initial_ping) = this.initial_ping.take() {
-            return Poll::Ready(Some(initial_ping.encoded()))
+            return Poll::Ready(Some(unbudgeted(initial_ping.encoded())))
         }
 
         loop {
@@ -248,7 +256,9 @@ impl Stream for PingPongProtoConnection {
                 return match cmd {
                     Command::PingMessage { msg, response } => {
                         this.pending_pong = Some(response);
-                        Poll::Ready(Some(PingPongProtoMessage::ping_message(msg).encoded()))
+                        Poll::Ready(Some(unbudgeted(
+                            PingPongProtoMessage::ping_message(msg).encoded(),
+                        )))
                     }
                 }
             }
@@ -260,11 +270,13 @@ impl Stream for PingPongProtoConnection {
 
             match msg.message {
                 PingPongProtoMessageKind::Ping => {
-                    return Poll::Ready(Some(PingPongProtoMessage::pong().encoded()))
+                    return Poll::Ready(Some(unbudgeted(PingPongProtoMessage::pong().encoded())))
                 }
                 PingPongProtoMessageKind::Pong => {}
                 PingPongProtoMessageKind::PingMessage(msg) => {
-                    return Poll::Ready(Some(PingPongProtoMessage::pong_message(msg).encoded()))
+                    return Poll::Ready(Some(unbudgeted(
+                        PingPongProtoMessage::pong_message(msg).encoded(),
+                    )))
                 }
                 PingPongProtoMessageKind::PongMessage(msg) => {
                     if let Some(sender) = this.pending_pong.take() {

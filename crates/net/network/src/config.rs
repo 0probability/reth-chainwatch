@@ -2,6 +2,10 @@
 
 use crate::{
     dial_authorizer::{DialAuthorizer, PermissiveDialAuthorizer},
+    ingress_limits::{
+        CHAINWATCH_ETH_DECODE_LIMIT, CHAINWATCH_ETH_MAX_MESSAGE_SIZE,
+        CHAINWATCH_INGRESS_BUDGET_BYTES, DEFAULT_ETH_DECODE_LIMIT, DEFAULT_INGRESS_BUDGET_BYTES,
+    },
     error::NetworkError,
     import::{BlockImport, ProofOfStakeBlockImport},
     transactions::TransactionsManagerConfig,
@@ -110,6 +114,10 @@ pub struct NetworkConfig<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     pub dial_authorizer: Arc<dyn DialAuthorizer>,
     /// When true, the Chainwatch secure profile is active and the authorizer must be restrictive.
     pub secure_dial_authorizer: bool,
+    /// Global inbound byte budget shared by every peer connection.
+    pub ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    /// Maximum concurrent ETH decoders across all sessions.
+    pub eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
     /// List of block number-hash pairs to check for required blocks.
     /// If non-empty, peers that don't have these blocks will be filtered out.
     pub required_block_hashes: Vec<BlockNumHash>,
@@ -243,6 +251,10 @@ pub struct NetworkConfigBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
     dial_authorizer: Arc<dyn DialAuthorizer>,
     /// When true, the Chainwatch secure profile is active and the authorizer must be restrictive.
     secure_dial_authorizer: bool,
+    /// Global inbound byte budget shared by every peer connection.
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    /// Maximum concurrent ETH decoders across all sessions.
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
     /// List of block hashes to check for required blocks.
     required_block_hashes: Vec<BlockNumHash>,
     /// Optional network id
@@ -293,6 +305,12 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             discard_full_transactions: false,
             dial_authorizer: Arc::new(PermissiveDialAuthorizer),
             secure_dial_authorizer: false,
+            ingress_budget: Arc::new(reth_ecies::ingress::SharedInboundBudget::new(
+                DEFAULT_INGRESS_BUDGET_BYTES,
+            )),
+            eth_decode_limit: Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(
+                DEFAULT_ETH_DECODE_LIMIT,
+            )),
             required_block_hashes: Vec::new(),
             network_id: None,
             snap_enabled: false,
@@ -657,6 +675,14 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
         self.discard_full_transactions = true;
         self.secure_dial_authorizer = true;
         self.dial_authorizer = authorizer;
+        // Secure mode pins the approved resource limits; there is no setter that can raise them.
+        self.eth_max_message_size = CHAINWATCH_ETH_MAX_MESSAGE_SIZE;
+        self.ingress_budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(
+            CHAINWATCH_INGRESS_BUDGET_BYTES,
+        ));
+        self.eth_decode_limit = Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(
+            CHAINWATCH_ETH_DECODE_LIMIT,
+        ));
         self
     }
 
@@ -711,6 +737,8 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             discard_full_transactions,
             dial_authorizer,
             secure_dial_authorizer,
+            ingress_budget,
+            eth_decode_limit,
             required_block_hashes,
             network_id,
             snap_enabled,
@@ -819,6 +847,8 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             discard_full_transactions,
             dial_authorizer,
             secure_dial_authorizer,
+            ingress_budget,
+            eth_decode_limit,
             required_block_hashes,
         }
     }
@@ -879,6 +909,30 @@ mod tests {
         assert!(config.discard_full_transactions);
         assert!(config.secure_dial_authorizer);
         assert!(!config.dial_authorizer.is_permissive());
+        // Secure mode pins the approved resource limits.
+        assert_eq!(config.eth_max_message_size, 4 * 1024 * 1024);
+        assert_eq!(config.ingress_budget.max(), 128 * 1024 * 1024);
+        assert_eq!(config.eth_decode_limit.max(), 4);
+    }
+
+    #[test]
+    fn test_chainwatch_security_cannot_raise_resource_limits() {
+        let config = builder()
+            .eth_max_message_size(64 * 1024 * 1024)
+            .chainwatch_p2p_security(restrictive_authorizer())
+            .build(NoopProvider::default());
+        // A later setter before the secure profile is overridden; the profile always re-pins.
+        assert_eq!(config.eth_max_message_size, 4 * 1024 * 1024);
+        assert_eq!(config.ingress_budget.max(), 128 * 1024 * 1024);
+        assert_eq!(config.eth_decode_limit.max(), 4);
+    }
+
+    #[test]
+    fn test_ordinary_build_keeps_compatible_defaults() {
+        let config = builder().build(NoopProvider::default());
+        assert!(!config.secure_dial_authorizer);
+        assert_eq!(config.ingress_budget.max(), crate::ingress_limits::DEFAULT_INGRESS_BUDGET_BYTES);
+        assert_eq!(config.eth_decode_limit.max(), crate::ingress_limits::DEFAULT_ETH_DECODE_LIMIT);
     }
 
     #[test]

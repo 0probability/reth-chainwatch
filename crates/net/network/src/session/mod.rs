@@ -136,6 +136,10 @@ pub struct SessionManager<N: NetworkPrimitives> {
     discard_full_transactions: bool,
     /// The single installed outbound dial authorizer.
     dial_authorizer: Arc<dyn DialAuthorizer>,
+    /// Global inbound byte budget shared by every connection.
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    /// Global ETH decoder concurrency limit.
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
     /// Shared local range information that gets propagated to active sessions.
     /// This represents the range of blocks that this node can serve to other peers.
     local_range_info: BlockRangeInfo,
@@ -161,6 +165,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         eth_max_message_size: usize,
         discard_full_transactions: bool,
         dial_authorizer: Arc<dyn DialAuthorizer>,
+        ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+        eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
         reject_block_announcements: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
@@ -200,6 +206,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             eth_max_message_size,
             discard_full_transactions,
             dial_authorizer,
+            ingress_budget,
+            eth_decode_limit,
             local_range_info,
             reject_block_announcements,
         }
@@ -343,6 +351,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 status,
                 fork_filter,
                 extra_handlers,
+                Arc::clone(&self.ingress_budget),
+                Arc::clone(&self.eth_decode_limit),
             ),
         ));
 
@@ -404,6 +414,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 status,
                 fork_filter,
                 extra_handlers,
+                Arc::clone(&self.ingress_budget),
+                Arc::clone(&self.eth_decode_limit),
             ),
         ));
 
@@ -1091,7 +1103,7 @@ pub(crate) async fn pending_session_with_timeout<F, N: NetworkPrimitives>(
     F: Future<Output = ()>,
 {
     if tokio::time::timeout(timeout, f).await.is_err() {
-        trace!(target: "net::session", ?remote_addr, ?direction, "pending session timed out");
+        trace!(target: "net::session", endpoint=%crate::privacy::RedactedEndpoint::new(remote_addr), ?direction, "pending session timed out");
         let event = PendingSessionEvent::Disconnected {
             remote_addr,
             session_id,
@@ -1120,6 +1132,8 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
     status: UnifiedStatus,
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
 ) {
     authenticate(
         handshake,
@@ -1137,6 +1151,8 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
         fork_filter,
         extra_handlers,
         None,
+        ingress_budget,
+        eth_decode_limit,
     )
     .await
 }
@@ -1157,6 +1173,8 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     status: UnifiedStatus,
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
 ) {
     let remote_addr = permit.remote_addr();
     let remote_peer_id = permit.peer_id();
@@ -1242,6 +1260,8 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
         fork_filter,
         extra_handlers,
         Some(dial_context),
+        ingress_budget,
+        eth_decode_limit,
     )
     .await
 }
@@ -1264,6 +1284,8 @@ async fn authenticate<N: NetworkPrimitives>(
     fork_filter: ForkFilter,
     extra_handlers: RlpxSubProtocolHandlers,
     dial_context: Option<DialContext>,
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
@@ -1295,6 +1317,8 @@ async fn authenticate<N: NetworkPrimitives>(
             fork_filter,
             extra_handlers,
             dial_context,
+            ingress_budget,
+            eth_decode_limit,
         )
         .await
     }
@@ -1353,6 +1377,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     fork_filter: ForkFilter,
     mut extra_handlers: RlpxSubProtocolHandlers,
     dial_context: Option<DialContext>,
+    ingress_budget: Arc<reth_ecies::ingress::SharedInboundBudget>,
+    eth_decode_limit: Arc<reth_eth_wire::ingress::DecodeLimiter>,
 ) -> PendingSessionEvent<N> {
     // Add extra protocols to the hello message
     extra_handlers.retain(|handler| hello.try_add_protocol(handler.protocol()).is_ok());
@@ -1482,6 +1508,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             }
         }
     } else {
+        // The raw ECIES frame buffer and the decompressed P2P frame share one global budget.
+        p2p_stream.inner_mut().set_shared_inbound_budget(Arc::clone(&ingress_budget));
+        p2p_stream.set_shared_inbound_budget(ingress_budget);
         let mut multiplex_stream = RlpxProtocolMultiplexer::new(p2p_stream);
         let (protocol_start, protocol_ready) = watch::channel(false);
 
@@ -1528,6 +1557,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         multiplex_stream
             .primary_mut()
             .set_discard_full_transactions(discard_full_transactions);
+        multiplex_stream.primary_mut().set_decode_limiter(eth_decode_limit);
 
         (multiplex_stream.into(), their_status)
     };

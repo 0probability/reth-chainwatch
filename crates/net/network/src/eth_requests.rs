@@ -2203,7 +2203,7 @@ mod tests {
                 },
             }))
             .unwrap();
-        requester.decode_message(encoded.as_ref().into()).unwrap();
+        requester.decode_message(encoded.as_ref()).unwrap();
     }
 
     /// Encodes a receipts response with the largest possible request ID.

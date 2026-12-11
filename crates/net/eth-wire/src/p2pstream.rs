@@ -15,12 +15,15 @@ use futures::{Sink, SinkExt, StreamExt};
 use pin_project::pin_project;
 use reth_codecs::add_arbitrary_tests;
 use reth_metrics::metrics::counter;
+
+use reth_ecies::ingress::{AllocationLease, BudgetedFrame, SharedInboundBudget};
 use reth_primitives_traits::GotExpected;
 use std::{
     collections::VecDeque,
     future::Future,
     io,
     pin::Pin,
+    sync::Arc,
     task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
@@ -318,6 +321,17 @@ pub struct P2PStream<S> {
     /// Whether a queued p2p control message needs to be flushed even if no subprotocol messages
     /// are sent by the caller.
     needs_control_flush: bool,
+
+    /// Global inbound budget shared by every connection, if installed.
+    shared_budget: Option<Arc<SharedInboundBudget>>,
+
+    /// A frame already read from the wire whose decompression is waiting for the shared budget.
+    /// Compressed frame that could not get shared-budget capacity, kept with its lease.
+    pending_frame: Option<(BytesMut, AllocationLease)>,
+
+    /// Shared-budget reservation for the frame currently being decoded.
+    /// Decompressed-frame reservation produced for the frame being built in this poll.
+    frame_guard: Option<AllocationLease>,
 }
 
 impl<S> P2PStream<S> {
@@ -339,12 +353,28 @@ impl<S> P2PStream<S> {
             disconnecting: false,
             needs_flush: false,
             needs_control_flush: false,
+            shared_budget: None,
+            pending_frame: None,
+            frame_guard: None,
         }
+    }
+
+    /// Installs the global inbound budget shared by every connection.
+    ///
+    /// Once installed, a frame's declared decompressed size is reserved before decompression
+    /// allocates it; when the budget is exhausted the stream parks instead of dropping the frame.
+    pub fn set_shared_inbound_budget(&mut self, budget: Arc<SharedInboundBudget>) {
+        self.shared_budget = Some(budget);
     }
 
     /// Returns a reference to the inner stream.
     pub const fn inner(&self) -> &S {
         &self.inner
+    }
+
+    /// Returns mutable access to the inner stream.
+    pub const fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
     }
 
     /// Sets a custom outgoing message buffer capacity.
@@ -554,7 +584,7 @@ impl<S> Stream for P2PStream<S>
 where
     S: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
 {
-    type Item = Result<BytesMut, P2PStreamError>;
+    type Item = Result<BudgetedFrame, P2PStreamError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -566,13 +596,25 @@ where
 
         let mut ping_batch_time = None;
 
-        // we should loop here to ensure we don't return Poll::Pending if we have a message to
-        // return behind any pings we need to respond to
-        while let Poll::Ready(res) = this.inner.poll_next_unpin(cx) {
-            let bytes = match res {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
-                None => return Poll::Ready(None),
+        // The previous frame's lease ends here: it was moved into the returned frame.
+        this.frame_guard = None;
+
+        loop {
+            // A frame read earlier could not get shared-budget capacity. Retry it before
+            // reading another one, so the reservation always precedes decompression.
+            // The compressed input stays alive (and charged) while the decompressed frame is
+            // built; the decompressed allocation gets its own reservation view.
+            let (bytes, _input_lease) = if let Some(pending) = this.pending_frame.take() {
+                pending
+            } else {
+                match this.inner.poll_next_unpin(cx) {
+                    Poll::Ready(Some(Ok(bytes))) => {
+                        (bytes, AllocationLease::uncharged())
+                    }
+                    Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Pending => return Poll::Pending,
+                }
             };
 
             if bytes.is_empty() {
@@ -662,6 +704,24 @@ where
                 })))
             }
 
+            // Reserve the decompressed size against the global inbound budget before
+            // allocating. The declared length was validated above from the snappy preamble, so
+            // this reservation covers exactly the memory the frame will retain.
+
+            if let Some(budget) = this.shared_budget.clone() {
+                match budget.poll_reserve(frame_len, cx) {
+                    Poll::Ready(guard) => {
+                        this.frame_guard = Some(AllocationLease::new(guard))
+                    }
+                    Poll::Pending => {
+                        // Keep the frame and resume here on the next wakeup; capacity is held
+                        // only while a frame is actually being decoded.
+                        this.pending_frame = Some((bytes, _input_lease));
+                        return Poll::Pending
+                    }
+                }
+            }
+
             // create a buffer to hold the decompressed message, adding a byte to the length for
             // the message ID byte, which is the first byte in this buffer
             let mut decompress_buf = BytesMut::zeroed(frame_len);
@@ -729,12 +789,16 @@ where
                     //
                     decompress_buf[0] = bytes[0] - MAX_RESERVED_MESSAGE_ID - 1;
 
-                    return Poll::Ready(Some(Ok(decompress_buf)))
+                    // Without a global budget nothing is charged; the frame still carries a
+                    // (zero-sized) lease so the type is uniform.
+                    let lease = this
+                        .frame_guard
+                        .take()
+                        .unwrap_or_else(AllocationLease::uncharged);
+                    return Poll::Ready(Some(Ok(BudgetedFrame::new(decompress_buf, lease))))
                 }
             }
         }
-
-        Poll::Pending
     }
 }
 
@@ -1306,6 +1370,54 @@ mod tests {
                 max_size: 4,
             } if capability == cap
         ));
+    }
+
+    #[tokio::test]
+    async fn shared_budget_is_held_for_a_delivered_frame_and_released_on_next_read() {
+        let cap = Capability::new_static("test", 1);
+        let shared_capabilities =
+            SharedCapabilities::try_new(vec![Protocol::new(cap.clone(), 1)], vec![cap.clone()])
+                .unwrap();
+        let wire_id = shared_capabilities.find(&cap).unwrap().message_id_offset();
+        let mut encoder = snap::raw::Encoder::new();
+        let mut scratch = Vec::new();
+        let first = compress_frame(&mut encoder, &mut scratch, wire_id, &[0; 3]).unwrap();
+        let transport =
+            InboundTransport { incoming: VecDeque::from([BytesMut::from(first.as_ref())]) };
+        let mut stream = P2PStream::new(transport, shared_capabilities);
+        // Exactly one 4-byte frame fits.
+        let budget = Arc::new(SharedInboundBudget::new(4));
+        stream.set_shared_inbound_budget(Arc::clone(&budget));
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let frame = match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(frame))) => frame,
+            other => panic!("frame must be delivered, got {other:?}"),
+        };
+        assert_eq!(frame.len(), 4);
+        // The reservation travels inside the delivered frame, not in the stream.
+        assert_eq!(budget.used(), 4);
+
+        // Dropping the wrapper is not enough to release it: the frame still owns it.
+        let lease = frame.lease().clone();
+        drop(frame);
+        assert_eq!(budget.used(), 4);
+
+        // Only the last owner of the allocation releases the reservation.
+        drop(lease);
+        assert_eq!(budget.used(), 0);
+
+        // The next read finds the transport exhausted.
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn shared_budget_never_exceeds_its_maximum() {
+        let budget = Arc::new(SharedInboundBudget::new(8));
+        let a = budget.try_reserve(8).unwrap();
+        assert!(budget.try_reserve(1).is_none());
+        drop(a);
+        assert!(budget.try_reserve(8).is_some());
     }
 
     #[tokio::test]

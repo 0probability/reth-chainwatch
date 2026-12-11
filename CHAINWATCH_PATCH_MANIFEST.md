@@ -86,10 +86,106 @@ Files:
 - `crates/net/network/tests/it/connect.rs`
   - Uses the authorized connect API.
 
+## D7.2: budgeted inbound frames (uncommitted)
+
+Purpose: no production path can retain inbound backing memory without retaining its
+reservation on the shared 128 MiB inbound budget.
+
+Breaking API change (no semver compatibility claimed):
+
+- `ConnectionHandler::Connection` is now `Stream<Item = BudgetedFrame>` instead of
+  `Stream<Item = BytesMut>` (`reth-ecies::ingress::BudgetedBuffer`, re-exported as
+  `reth_eth_wire::frame::BudgetedFrame`). This affects external implementers of
+  `ConnectionHandler` in `reth-network`.
+- A `BudgetedFrame` owns its allocation's `AllocationLease`. Implementers must keep the frame
+  value alive while reading its bytes (`frame.bytes()`, `&frame[..]`, `AsRef<[u8]>`,
+  `std::io::Read`) and may mutate it in place (`frame.set_byte(index, value)`).
+- It is deliberately not `Clone` and exposes no owned `BytesMut`/`Bytes` conversion: cloning a
+  `BytesMut` copies into a new allocation, which would need its own reservation. Returning
+  unbudgeted raw buffers is no longer supported because the reservation would be released while
+  the bytes are still retained.
+- To adapt an existing implementation, change the stream item type, keep the frame alive through
+  decode (decoded protocol messages own their data), and wrap locally encoded outbound bytes with
+  an uncharged lease only where no inbound budget applies.
+- The in-workspace example `examples/custom-rlpx-subprotocol` is migrated.
+
+
 ## Dependency and scope statement
 
 - No `Cargo.toml` or `Cargo.lock` changes.
 - No dependency additions or upgrades.
 - No Chainwatch repository changes.
 - No unrelated Reth crate changes.
-- D7 is intentionally uncommitted pending owner review.
+- D7 was committed as `e5912732877b16b579658b99c0b57a05c0b6d5b9` (`fix(network): enforce
+  Chainwatch dial authorization`) on top of D9 `3697063eb8a499e7ee702f13b171d98e669cdadd`,
+  itself on the pinned base `b9abbcc1b982755baa9021e6874e2e58936ca65f`.
+
+## D7.1: ingress and privacy hardening (uncommitted)
+
+Purpose: enforce the approved resource and privacy limits at the correct points in the inbound
+path, for the Chainwatch secure profile.
+
+New security limits (pinned by `chainwatch_p2p_security`):
+
+- ETH maximum message payload: 4 MiB (`CHAINWATCH_ETH_MAX_MESSAGE_SIZE`).
+- Global inbound byte budget across all peer connections: 128 MiB
+  (`CHAINWATCH_INGRESS_BUDGET_BYTES`).
+- Maximum concurrent ETH decoders: 4 (`CHAINWATCH_ETH_DECODE_LIMIT`).
+
+Where each is enforced:
+
+- ETH frame size: `P2PStream::poll_next` computes the declared uncompressed length from the snappy
+  preamble and checks it against the primary ETH protocol's `ProtocolIngressLimits` before
+  allocating or decompressing. The ETH limit is installed in
+  `RlpxProtocolMultiplexer::into_eth_satellite_stream` from `eth_max_message_size`. SNAP keeps its
+  own limits.
+- Global budget: `P2PStream` reserves the declared frame length on a `SharedInboundBudget` before
+  `BytesMut::zeroed`, parking (not dropping) the already-read frame when exhausted. The
+  reservation is owned by the `BudgetedFrame` itself and travels with it into the inbound queue,
+  so it is released only when the last owner of the frame (or a view of it) is dropped. One
+  `SharedInboundBudget` is created in `NetworkConfig` and cloned into every session.
+- Decoder concurrency: `EthStream::poll_next` acquires a permit from a `DecodeLimiter` for the
+  synchronous decode only, parking when all four are busy. One `DecodeLimiter` is created in
+  `NetworkConfig` and shared by every session.
+
+Files:
+
+- `crates/net/eth-wire/src/ingress.rs` (new): `SharedInboundBudget`, `SharedInboundGuard`,
+  `DecodeLimiter`, `DecodePermit`.
+- `crates/net/eth-wire/src/lib.rs`: exports the ingress types.
+- `crates/net/eth-wire/src/p2pstream.rs`: shared-budget reservation before decompression.
+- `crates/net/eth-wire/src/multiplex.rs`: ETH frame limit and guard handoff into the inbound
+  queue.
+- `crates/net/eth-wire/src/ethstream.rs`: decode limiter around the ETH decode.
+- `crates/net/network/src/ingress_limits.rs` (new): limit constants.
+- `crates/net/network/src/privacy.rs` (new): `RedactedEndpoint` and an endpoint-leak detector.
+- `crates/net/network/src/config.rs`: limit fields; `chainwatch_p2p_security` pins them.
+- `crates/net/network/src/manager.rs`: defensive secure-limit rejection; session wiring.
+- `crates/net/network/src/session/mod.rs`: installs the budget and limiter per session.
+- `crates/net/network/src/error.rs`: `InsecureResourceLimits`; address redaction in messages.
+- `crates/net/network/src/lib.rs`: module declarations.
+- `crates/net/network/src/{manager,peers,swarm}.rs` and `session/{mod,tests,active}.rs`: endpoint
+  log redaction and updated call sites.
+
+Tests performed (offline):
+
+- `cargo test -p reth-eth-wire --offline`: 111 + 3 + 1 + 6 + 2 passed (includes D9 discard, NPH,
+  SNAP `0x02`, shared-budget retention, decode-limiter parking).
+- `cargo test -p reth-network --lib --offline`: 367 passed.
+- `cargo test -p reth-network --test it --offline`: 77 passed, 1 ignored.
+- `cargo test -p reth-network-types --offline`: 1 passed.
+- `cargo clippy -p reth-eth-wire -p reth-network -p reth-network-api -p reth-network-types
+  --offline --all-targets -- -D warnings`: clean.
+- `git diff --check`: clean.
+
+Remaining limitations:
+
+- The global budget covers decompressed frames retained in the ETH/satellite inbound queues and
+  the decode buffer. It does not cover the raw ECIES read buffer (`Framed` grows it to hold one
+  frame), per-connection outgoing buffers, or protocol objects that are not frames. A single
+  raw frame is bounded by the 24-bit ECIES header length field.
+- The ETH frame limit is applied to the primary ETH protocol; SNAP has its own negotiated limits.
+- The decoder limiter counts decodes, not separate sessions; a session parked on the limiter
+  yields to the runtime, so revocation and shutdown paths are not blocked.
+- Endpoint redaction covers `reth-network` production logs and `NetworkError` display. Errors
+  wrapping `io::Error` keep the OS message, but std does not embed socket addresses in them.

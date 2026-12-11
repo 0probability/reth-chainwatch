@@ -18,6 +18,7 @@ mod disconnect;
 pub mod errors;
 pub mod eth_snap;
 mod ethstream;
+pub mod ingress;
 mod hello;
 pub mod multiplex;
 mod p2pstream;
@@ -39,6 +40,7 @@ pub use crate::{
     disconnect::CanDisconnect,
     eth_snap::{EthSnapMessage, EthSnapStream},
     ethstream::{EthStream, EthStreamInner, UnauthedEthStream},
+    ingress::{DecodeLimiter, DecodePermit},
     hello::{HelloMessage, HelloMessageBuilder, HelloMessageWithProtocols},
     p2pstream::{
         DisconnectP2P, P2PMessage, P2PMessageID, P2PStream, UnauthedP2PStream, HANDSHAKE_TIMEOUT,
@@ -50,3 +52,16 @@ pub use crate::{
 // Re-export wire types
 #[doc(inline)]
 pub use reth_eth_wire_types::*;
+
+/// The inbound frame type yielded by protocol connections, with its allocation lease.
+///
+/// Subprotocol implementers receive [`BudgetedFrame`] from
+/// [`ConnectionHandler::Connection`](reth_network_api::protocol::ConnectionHandler) and must
+/// keep it alive while reading its bytes ([`BudgetedFrame::bytes`], `Deref<[u8]>`). It is not
+/// `Clone` and exposes no owned byte view: the global inbound reservation stays attached for
+/// as long as the frame is retained.
+pub mod frame {
+    pub use reth_ecies::ingress::{
+        AllocationLease, BudgetedBuffer as BudgetedFrame, SharedInboundBudget, SharedInboundGuard,
+    };
+}

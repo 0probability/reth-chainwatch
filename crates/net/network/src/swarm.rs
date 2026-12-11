@@ -170,7 +170,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 })
             }
             SessionEvent::AlreadyConnected { peer_id, remote_addr, direction } => {
-                trace!(target: "net", ?peer_id, ?remote_addr, ?direction, "already connected");
+                trace!(target: "net", ?peer_id, endpoint=%crate::privacy::RedactedEndpoint::new(remote_addr), ?direction, "already connected");
                 self.state.peers_mut().on_already_connected(direction);
                 None
             }
@@ -219,10 +219,10 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 if let Err(err) = self.peers_mut().on_incoming_pending_session(remote_addr.ip()) {
                     match err {
                         InboundConnectionError::IpBanned => {
-                            trace!(target: "net", ?remote_addr, "The incoming ip address is in the ban list");
+                            trace!(target: "net", endpoint=%crate::privacy::RedactedEndpoint::new(remote_addr), "The incoming ip address is in the ban list");
                         }
                         InboundConnectionError::ExceedsCapacity => {
-                            trace!(target: "net", ?remote_addr, "No capacity for incoming connection");
+                            trace!(target: "net", endpoint=%crate::privacy::RedactedEndpoint::new(remote_addr), "No capacity for incoming connection");
                             self.sessions.try_disconnect_incoming_connection(
                                 stream,
                                 DisconnectReason::TooManyPeers,
@@ -234,7 +234,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
 
                 match self.sessions.on_incoming(stream, remote_addr) {
                     Ok(session_id) => {
-                        trace!(target: "net", ?remote_addr, "Incoming connection");
+                        trace!(target: "net", endpoint=%crate::privacy::RedactedEndpoint::new(remote_addr), "Incoming connection");
                         return Some(SwarmEvent::IncomingTcpConnection { session_id, remote_addr })
                     }
                     Err(err) => {

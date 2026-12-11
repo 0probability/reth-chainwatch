@@ -45,7 +45,7 @@ pub enum NetworkError {
     #[error(transparent)]
     Io(#[from] io::Error),
     /// Error when an address is already in use.
-    #[error("address {kind} is already in use (os error 98). Choose a different port using {}", kind.flags())]
+    #[error("address already in use (os error 98). Choose a different port using {}", kind.flags())]
     AddressAlreadyInUse {
         /// Service kind.
         kind: ServiceKind,
@@ -53,7 +53,7 @@ pub enum NetworkError {
         error: io::Error,
     },
     /// IO error when creating the discovery service
-    #[error("failed to launch discovery service on {0}: {1}")]
+    #[error("failed to launch discovery service: {1}")]
     Discovery(SocketAddr, io::Error),
     /// An error occurred with discovery v5 node.
     #[error("discv5 error, {0}")]
@@ -66,11 +66,16 @@ pub enum NetworkError {
     /// Secure Chainwatch mode was enabled without a restrictive dial authorizer.
     #[error("chainwatch secure mode requires a restrictive dial authorizer")]
     DialAuthorizerNotInstalled,
+    /// Secure Chainwatch mode was enabled with resource limits that exceed the approved values.
+    #[error("chainwatch secure mode requires the approved ingress and decode limits")]
+    InsecureResourceLimits,
 }
 
 impl NetworkError {
     /// Converts a `std::io::Error` to a more descriptive `NetworkError`.
     pub fn from_io_error(err: io::Error, kind: ServiceKind) -> Self {
+        // Endpoint-bearing OS text must not reach logs or IPC: keep the kind, scrub the message.
+        let err = crate::privacy::sanitize_io_error(&err);
         match err.kind() {
             ErrorKind::AddrInUse => Self::AddressAlreadyInUse { kind, error: err },
             _ => {
@@ -398,7 +403,9 @@ mod tests {
                 error: io::Error::from(ErrorKind::AddrInUse),
             };
 
-            assert!(err.to_string().contains(kind.flags()));
+            let text = err.to_string();
+            assert!(text.contains(kind.flags()));
+            assert!(!crate::privacy::contains_endpoint(&text, &[addr]), "leaked {text}");
         }
     }
 }

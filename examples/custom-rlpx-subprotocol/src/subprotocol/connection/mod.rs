@@ -1,7 +1,6 @@
 use super::protocol::proto::{CustomRlpxProtoMessage, CustomRlpxProtoMessageKind};
-use alloy_primitives::bytes::BytesMut;
 use futures::{Stream, StreamExt};
-use reth_ethereum::network::eth_wire::multiplex::ProtocolConnection;
+use reth_ethereum::network::eth_wire::{frame::BudgetedFrame, multiplex::ProtocolConnection};
 use std::{
     pin::Pin,
     task::{ready, Context, Poll},
@@ -30,12 +29,12 @@ pub(crate) struct CustomRlpxConnection {
 }
 
 impl Stream for CustomRlpxConnection {
-    type Item = BytesMut;
+    type Item = BudgetedFrame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(initial_ping) = this.initial_ping.take() {
-            return Poll::Ready(Some(initial_ping.encoded()))
+            return Poll::Ready(Some(unbudgeted(initial_ping.encoded())))
         }
 
         loop {
@@ -43,24 +42,30 @@ impl Stream for CustomRlpxConnection {
                 return match cmd {
                     CustomCommand::Message { msg, response } => {
                         this.pending_pong = Some(response);
-                        Poll::Ready(Some(CustomRlpxProtoMessage::ping_message(msg).encoded()))
+                        Poll::Ready(Some(unbudgeted(
+                            CustomRlpxProtoMessage::ping_message(msg).encoded(),
+                        )))
                     }
                 }
             }
 
             let Some(msg) = ready!(this.conn.poll_next_unpin(cx)) else { return Poll::Ready(None) };
 
+            // The budgeted frame stays alive for the whole decode; the decoded message owns its
+            // data, so the frame (and its reservation) is released right after.
             let Some(msg) = CustomRlpxProtoMessage::decode_message(&mut &msg[..]) else {
                 return Poll::Ready(None)
             };
 
             match msg.message {
                 CustomRlpxProtoMessageKind::Ping => {
-                    return Poll::Ready(Some(CustomRlpxProtoMessage::pong().encoded()))
+                    return Poll::Ready(Some(unbudgeted(CustomRlpxProtoMessage::pong().encoded())))
                 }
                 CustomRlpxProtoMessageKind::Pong => {}
                 CustomRlpxProtoMessageKind::PingMessage(msg) => {
-                    return Poll::Ready(Some(CustomRlpxProtoMessage::pong_message(msg).encoded()))
+                    return Poll::Ready(Some(unbudgeted(
+                        CustomRlpxProtoMessage::pong_message(msg).encoded(),
+                    )))
                 }
                 CustomRlpxProtoMessageKind::PongMessage(msg) => {
                     if let Some(sender) = this.pending_pong.take() {
@@ -73,4 +78,13 @@ impl Stream for CustomRlpxConnection {
             return Poll::Pending
         }
     }
+}
+
+/// Wraps locally encoded bytes with an uncharged lease.
+///
+/// The example installs no global inbound budget; outbound messages it encodes itself are not
+/// charged, while frames received from the wire carry the real reservation.
+fn unbudgeted(bytes: alloy_primitives::bytes::BytesMut) -> BudgetedFrame {
+    use reth_ethereum::network::eth_wire::frame::{AllocationLease, BudgetedFrame};
+    BudgetedFrame::new(bytes, AllocationLease::uncharged())
 }

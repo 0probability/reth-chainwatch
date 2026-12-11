@@ -15,6 +15,8 @@ const MAX_INITIAL_HANDSHAKE_SIZE: usize = 2048;
 pub struct ECIESCodec {
     ecies: ECIES,
     state: ECIESState,
+    /// Declared body length of the frame whose header was last read.
+    declared_body_len: usize,
 }
 
 /// Current ECIES state of a connection
@@ -45,13 +47,36 @@ pub enum ECIESState {
 impl ECIESCodec {
     /// Create a new server codec using the given secret key
     pub(crate) fn new_server(secret_key: SecretKey) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_server(secret_key)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_server(secret_key)?,
+            state: ECIESState::Auth,
+            declared_body_len: 0,
+        })
     }
 
     /// Create a new client codec using the given secret key and the server's public id
     pub(crate) fn new_client(secret_key: SecretKey, remote_id: PeerId) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_client(secret_key, remote_id)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_client(secret_key, remote_id)?,
+            state: ECIESState::Auth,
+            declared_body_len: 0,
+        })
     }
+}
+
+impl ECIESCodec {
+    /// Length of the fixed ECIES frame header.
+    pub const fn header_len() -> usize {
+        ECIES::header_len()
+    }
+
+    /// Returns the exact buffer length at which the current frame is complete, while its body is
+    /// still pending: the header plus the declared body. Callers must not read past it.
+    pub(crate) fn allowed_len(&self) -> Option<usize> {
+        (self.state == ECIESState::Body)
+            .then(|| ECIES::header_len().saturating_add(self.declared_body_len))
+    }
+
 }
 
 impl Decoder for ECIESCodec {
@@ -108,6 +133,7 @@ impl Decoder for ECIESCodec {
 
                     let body_size =
                         self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+                    self.declared_body_len = self.ecies.body_len();
 
                     if body_size > MAX_INITIAL_HANDSHAKE_SIZE {
                         trace!(?body_size, max=?MAX_INITIAL_HANDSHAKE_SIZE, "Body exceeds max initial handshake size");
@@ -127,6 +153,7 @@ impl Decoder for ECIESCodec {
                     }
 
                     self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+                    self.declared_body_len = self.ecies.body_len();
 
                     self.state = ECIESState::Body;
                 }

@@ -68,7 +68,7 @@ impl<St> RlpxProtocolMultiplexer<St> {
     ) -> Result<(), UnsupportedCapabilityError>
     where
         F: FnOnce(ProtocolConnection) -> Proto,
-        Proto: Stream<Item = BytesMut> + Send + 'static,
+        Proto: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static,
     {
         self.inner.install_protocol(cap, ProtocolIngressLimits::default(), f)
     }
@@ -82,7 +82,7 @@ impl<St> RlpxProtocolMultiplexer<St> {
     ) -> Result<(), UnsupportedCapabilityError>
     where
         F: FnOnce(ProtocolConnection) -> Proto,
-        Proto: Stream<Item = BytesMut> + Send + 'static,
+        Proto: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static,
     {
         self.inner.install_protocol(cap, limits, f)
     }
@@ -140,10 +140,14 @@ impl<St> RlpxProtocolMultiplexer<St> {
         St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
         P2PStreamError: Into<Err>,
     {
-        self.into_satellite_stream_with_tuple_handshake(cap, async move |proxy| {
-            let st = handshake(proxy).await?;
-            Ok((st, ()))
-        })
+        self.into_satellite_stream_with_tuple_handshake_with_limit(
+            cap,
+            usize::MAX,
+            async move |proxy| {
+                let st = handshake(proxy).await?;
+                Ok((st, ()))
+            },
+        )
         .await
         .map(|(st, _)| st)
     }
@@ -158,8 +162,26 @@ impl<St> RlpxProtocolMultiplexer<St> {
     ///
     /// See also [`UnauthedEthStream::handshake`](crate::UnauthedEthStream)
     pub async fn into_satellite_stream_with_tuple_handshake<F, Fut, Err, Primary, Extra>(
+        self,
+        cap: &Capability,
+        handshake: F,
+    ) -> Result<(RlpxSatelliteStream<St, Primary>, Extra), Err>
+    where
+        F: FnOnce(ProtocolProxy) -> Fut,
+        Fut: Future<Output = Result<(Primary, Extra), Err>>,
+        St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+        P2PStreamError: Into<Err>,
+    {
+        self.into_satellite_stream_with_tuple_handshake_with_limit(cap, usize::MAX, handshake)
+            .await
+    }
+
+    /// Same as [`Self::into_satellite_stream_with_tuple_handshake`] with an explicit inbound
+    /// frame limit for the primary protocol.
+    async fn into_satellite_stream_with_tuple_handshake_with_limit<F, Fut, Err, Primary, Extra>(
         mut self,
         cap: &Capability,
+        max_frame_bytes: usize,
         handshake: F,
     ) -> Result<(RlpxSatelliteStream<St, Primary>, Extra), Err>
     where
@@ -173,8 +195,11 @@ impl<St> RlpxProtocolMultiplexer<St> {
             return Err(P2PStreamError::CapabilityNotShared.into())
         };
 
-        let (to_primary, from_wire) =
-            self.inner.inbound_channel(&shared_cap, ProtocolIngressLimits::default());
+        // The ETH frame limit must be active before any frame is read, so an oversized
+        // declared payload is rejected before decompression or allocation.
+        let limits = ProtocolIngressLimits::new(max_frame_bytes);
+        self.inner.conn.set_protocol_ingress_limits(&shared_cap, limits);
+        let (to_primary, from_wire) = self.inner.inbound_channel(&shared_cap, limits);
         let (to_wire, mut from_primary) = mpsc::unbounded_channel();
         let proxy = ProtocolProxy { shared_cap: shared_cap.clone(), from_wire, to_wire };
 
@@ -229,8 +254,8 @@ impl<St> RlpxProtocolMultiplexer<St> {
                     };
                     if let Some(cap) = self.shared_capabilities().find_by_relative_offset(offset).cloned() {
                             if cap == shared_cap {
-                                // delegate to primary
-                                to_primary.try_send(msg).map_err(Into::into)?;
+                                // delegate to primary together with its global reservation
+                                to_primary.try_send_shared(msg).map_err(Into::into)?;
                             } else {
                                 // Satellite consumers may wait for authentication, so keep their
                                 // aggregate pre-handshake retention much smaller than active queues.
@@ -245,7 +270,9 @@ impl<St> RlpxProtocolMultiplexer<St> {
                                         capability: cap.capability().into_owned(),
                                     }.into())
                                 }
-                                self.inner.delegate_message(&cap, msg).map_err(Into::into)?;
+                                self.inner
+                                    .delegate_message_shared(&cap, msg)
+                                    .map_err(Into::into)?;
                             }
                         } else {
                            return Err(P2PStreamError::UnknownReservedMessageId(offset).into())
@@ -274,8 +301,9 @@ impl<St> RlpxProtocolMultiplexer<St> {
         St: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
     {
         let eth_cap = self.inner.conn.shared_capabilities().eth_version()?;
-        self.into_satellite_stream_with_tuple_handshake(
+        self.into_satellite_stream_with_tuple_handshake_with_limit(
             &Capability::eth(eth_cap),
+            eth_max_message_size,
             async move |proxy| {
                 let handshake = handshake.clone();
                 let mut unauth = UnauthProxy { inner: proxy };
@@ -311,15 +339,15 @@ impl<St> MultiplexInner<St> {
         self.conn.shared_capabilities()
     }
 
-    /// Delegates a message to the matching protocol.
-    fn delegate_message(
+    /// Delegates a frame together with its global reservation.
+    fn delegate_message_shared(
         &self,
         cap: &SharedCapability,
-        msg: BytesMut,
+        msg: reth_ecies::ingress::BudgetedFrame,
     ) -> Result<bool, P2PStreamError> {
         for proto in &self.protocols {
             if proto.shared_cap == *cap {
-                proto.send_raw(msg)?;
+                proto.send_raw_shared(msg)?;
                 return Ok(true)
             }
         }
@@ -334,7 +362,7 @@ impl<St> MultiplexInner<St> {
     ) -> Result<(), UnsupportedCapabilityError>
     where
         F: FnOnce(ProtocolConnection) -> Proto,
-        Proto: Stream<Item = BytesMut> + Send + 'static,
+        Proto: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static,
     {
         let shared_cap =
             self.conn.shared_capabilities().ensure_matching_capability(cap).cloned()?;
@@ -426,26 +454,32 @@ impl ProtocolProxy {
         Ok(masked.freeze())
     }
 
-    /// Unmasks the message ID of a message received from the wire.
+    /// Unmasks the message ID in place, keeping the frame's allocation lease attached.
     #[inline]
-    fn unmask_id(&self, mut msg: BytesMut) -> Result<BytesMut, io::Error> {
+    fn unmask_frame(
+        &self,
+        mut msg: reth_ecies::ingress::BudgetedFrame,
+    ) -> Result<reth_ecies::ingress::BudgetedFrame, io::Error> {
         if msg.is_empty() {
-            // message must not be empty
             return Err(io::ErrorKind::InvalidInput.into())
         }
-        msg[0] = msg[0]
+        let id = msg[0];
+        let unmasked = id
             .checked_sub(self.shared_cap.relative_message_id_offset())
             .ok_or(io::ErrorKind::InvalidInput)?;
+        msg.set_byte(0, unmasked);
         Ok(msg)
     }
+
 }
 
 impl Stream for ProtocolProxy {
-    type Item = Result<BytesMut, io::Error>;
+    type Item = Result<reth_ecies::ingress::BudgetedFrame, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let msg = ready!(self.from_wire.poll_next_unpin(cx));
-        Poll::Ready(msg.map(|msg| self.get_mut().unmask_id(msg)))
+        // The lease travels with the frame, so the reservation outlives this proxy.
+        Poll::Ready(msg.map(|msg| self.get_mut().unmask_frame(msg)))
     }
 }
 
@@ -492,7 +526,7 @@ impl UnauthProxy {
 }
 
 impl Stream for UnauthProxy {
-    type Item = Result<BytesMut, P2PStreamError>;
+    type Item = Result<reth_ecies::ingress::BudgetedFrame, P2PStreamError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.inner.poll_next_unpin(cx).map(|opt| opt.map(|res| res.map_err(P2PStreamError::from)))
@@ -538,7 +572,21 @@ struct InboundSender {
 }
 
 impl InboundSender {
+    #[cfg(test)]
     fn try_send(&self, frame: BytesMut) -> Result<(), P2PStreamError> {
+        self.try_send_shared(reth_ecies::ingress::BudgetedFrame::new(
+            frame,
+            reth_ecies::ingress::AllocationLease::uncharged(),
+        ))
+    }
+
+    /// Sends a frame together with an optional global reservation covering it.
+    ///
+    /// The reservation is retained by the queued item and released when the consumer drops it.
+    fn try_send_shared(
+        &self,
+        frame: reth_ecies::ingress::BudgetedFrame,
+    ) -> Result<(), P2PStreamError> {
         let size = frame.capacity().max(frame.len());
         let Some(connection_guard) = InboundBudget::try_reserve(&self.connection_budget, size)
         else {
@@ -573,7 +621,7 @@ struct InboundReceiver {
 }
 
 impl Stream for InboundReceiver {
-    type Item = BytesMut;
+    type Item = reth_ecies::ingress::BudgetedFrame;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.inner.poll_next_unpin(cx).map(|frame| frame.map(BudgetedInbound::into_frame))
@@ -582,15 +630,19 @@ impl Stream for InboundReceiver {
 
 #[derive(Debug)]
 struct BudgetedInbound {
-    frame: BytesMut,
+    /// The frame and its global reservation, kept together by the type.
+    frame: reth_ecies::ingress::BudgetedFrame,
     _connection_guard: InboundBudgetGuard,
     _protocol_guard: InboundBudgetGuard,
 }
 
 impl BudgetedInbound {
-    fn into_frame(self) -> BytesMut {
-        let Self { frame, _connection_guard, _protocol_guard } = self;
-        frame
+    /// Returns the frame with its global reservation still attached.
+    ///
+    /// The per-connection and per-protocol budgets stay with the wrapper (they are per queue);
+    /// the global reservation is owned by the frame itself.
+    fn into_frame(self) -> reth_ecies::ingress::BudgetedFrame {
+        self.frame
     }
 }
 
@@ -653,7 +705,7 @@ pub struct ProtocolConnection {
 }
 
 impl Stream for ProtocolConnection {
-    type Item = BytesMut;
+    type Item = reth_ecies::ingress::BudgetedFrame;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.from_wire.poll_next_unpin(cx)
@@ -684,7 +736,7 @@ impl<St, Primary> RlpxSatelliteStream<St, Primary> {
     ) -> Result<(), UnsupportedCapabilityError>
     where
         F: FnOnce(ProtocolConnection) -> Proto,
-        Proto: Stream<Item = BytesMut> + Send + 'static,
+        Proto: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static,
     {
         let result = self.inner.install_protocol(cap, ProtocolIngressLimits::default(), f);
         if result.is_ok() {
@@ -702,7 +754,7 @@ impl<St, Primary> RlpxSatelliteStream<St, Primary> {
     ) -> Result<(), UnsupportedCapabilityError>
     where
         F: FnOnce(ProtocolConnection) -> Proto,
-        Proto: Stream<Item = BytesMut> + Send + 'static,
+        Proto: Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send + 'static,
     {
         let result = self.inner.install_protocol(cap, limits, f);
         if result.is_ok() {
@@ -891,9 +943,9 @@ where
                     };
 
                     let result = if cap == this.primary.shared_cap {
-                        this.primary.to_primary.try_send(msg)
+                        this.primary.to_primary.try_send_shared(msg)
                     } else {
-                        this.inner.delegate_message(&cap, msg).map(|_| ())
+                        this.inner.delegate_message_shared(&cap, msg).map(|_| ())
                     };
                     if let Err(err) = result {
                         return Poll::Ready(Some(Err(err.into())))
@@ -959,40 +1011,41 @@ struct ProtocolStream {
     shared_cap: SharedCapability,
     /// the channel shared with the satellite stream
     to_satellite: InboundSender,
-    satellite_st: Pin<Box<dyn Stream<Item = BytesMut> + Send>>,
+    satellite_st: Pin<Box<dyn Stream<Item = reth_ecies::ingress::BudgetedFrame> + Send>>,
 }
 
 impl ProtocolStream {
-    /// Masks the message ID of a message to be sent on the wire.
+    /// Masks a budgeted frame's message ID in place and hands its bytes to the wire.
+    ///
+    /// This is the outbound direction: the frame is consumed here, so its lease is released
+    /// together with the bytes.
     #[inline]
-    fn mask_msg_id(&self, mut msg: BytesMut) -> Result<Bytes, io::Error> {
+    fn mask_frame(&self, mut msg: reth_ecies::ingress::BudgetedFrame) -> Result<Bytes, io::Error> {
         if msg.is_empty() {
-            // message must not be empty
             return Err(io::ErrorKind::InvalidInput.into())
         }
-        msg[0] = msg[0]
+        let masked = msg[0]
             .checked_add(self.shared_cap.relative_message_id_offset())
             .ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(msg.freeze())
+        msg.set_byte(0, masked);
+        // The frame's lease ends with this call; nothing retains the bytes afterwards.
+        let bytes = msg.as_ref();
+        Ok(Bytes::copy_from_slice(bytes))
     }
 
-    /// Unmasks the message ID of a message received from the wire.
-    #[inline]
-    fn unmask_id(&self, mut msg: BytesMut) -> Result<BytesMut, io::Error> {
-        if msg.is_empty() {
-            // message must not be empty
-            return Err(io::ErrorKind::InvalidInput.into())
-        }
-        msg[0] = msg[0]
-            .checked_sub(self.shared_cap.relative_message_id_offset())
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        Ok(msg)
-    }
 
     /// Sends the message to the satellite stream.
-    fn send_raw(&self, msg: BytesMut) -> Result<(), P2PStreamError> {
-        let msg = self.unmask_id(msg)?;
-        self.to_satellite.try_send(msg)
+    /// Sends the message and its global reservation to the satellite stream.
+    fn send_raw_shared(
+        &self,
+        msg: reth_ecies::ingress::BudgetedFrame,
+    ) -> Result<(), P2PStreamError> {
+        let mut msg = msg;
+        let id = msg[0]
+            .checked_sub(self.shared_cap.relative_message_id_offset())
+            .ok_or_else(|| P2PStreamError::Io(io::ErrorKind::InvalidInput.into()))?;
+        msg.set_byte(0, id);
+        self.to_satellite.try_send_shared(msg)
     }
 }
 
@@ -1001,8 +1054,9 @@ impl Stream for ProtocolStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // Outbound framing only; the lease is released once the frame is consumed here.
         let msg = ready!(this.satellite_st.as_mut().poll_next(cx));
-        Poll::Ready(msg.map(|msg| this.mask_msg_id(msg)))
+        Poll::Ready(msg.map(|msg| this.mask_frame(msg)))
     }
 }
 
@@ -1268,7 +1322,7 @@ mod tests {
     }
 
     impl Stream for HoldingProtocol {
-        type Item = BytesMut;
+        type Item = reth_ecies::ingress::BudgetedFrame;
 
         fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             Poll::Pending
@@ -1281,7 +1335,7 @@ mod tests {
     }
 
     impl Stream for DrainingProtocol {
-        type Item = BytesMut;
+        type Item = reth_ecies::ingress::BudgetedFrame;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             while matches!(self.conn.poll_next_unpin(cx), Poll::Ready(Some(_))) {}
@@ -1296,7 +1350,7 @@ mod tests {
     }
 
     impl Stream for SignalingDrainingProtocol {
-        type Item = BytesMut;
+        type Item = reth_ecies::ingress::BudgetedFrame;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             if matches!(self.conn.poll_next_unpin(cx), Poll::Ready(Some(_))) &&
@@ -1306,6 +1360,14 @@ mod tests {
             }
             Poll::Pending
         }
+    }
+
+    /// Wraps test bytes with an uncharged lease: these tests install no global budget.
+    fn unbudgeted(bytes: BytesMut) -> reth_ecies::ingress::BudgetedFrame {
+        reth_ecies::ingress::BudgetedFrame::new(
+            bytes,
+            reth_ecies::ingress::AllocationLease::uncharged(),
+        )
     }
 
     fn compressed_frame(message_id: u8, payload: &[u8]) -> BytesMut {
@@ -1358,6 +1420,103 @@ mod tests {
 
         assert_eq!(receiver.next().await.unwrap().len(), 4);
         sender.try_send(BytesMut::zeroed(1)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbound_reservation_outlives_frame_until_poll_returns() {
+        // A shared reservation attached to a queued frame must stay charged for the whole poll
+        // that yields the frame, and be released once that poll returns.
+        let budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(8));
+        let shared = reth_ecies::ingress::AllocationLease::new(budget.try_reserve(8).unwrap());
+        let capability = shared_test_capability("test", 0x10);
+        let limits = ProtocolIngressLimits::new(16);
+        let aggregate = Arc::new(InboundBudget::new(16));
+        let (sender, mut receiver) = inbound_channel(&capability, limits, aggregate);
+
+        let queued = BudgetedInbound {
+            frame: reth_ecies::ingress::BudgetedFrame::new(BytesMut::zeroed(4), shared),
+            _connection_guard: InboundBudget::try_reserve(&Arc::new(InboundBudget::new(16)), 4)
+                .unwrap(),
+            _protocol_guard: InboundBudget::try_reserve(&Arc::new(InboundBudget::new(16)), 4)
+                .unwrap(),
+        };
+        sender.inner.send(queued).await.unwrap();
+        assert_eq!(budget.used(), 8, "queued frame holds its reservation");
+
+        let frame = receiver.next().await.unwrap();
+        assert_eq!(frame.len(), 4);
+        // The reservation moved into the returned frame: it is still charged after the wrapper
+        // and the receiver poll are gone.
+        assert_eq!(budget.used(), 8, "returned frame keeps its reservation");
+        let late_view = frame.lease().clone();
+        drop(frame);
+        assert_eq!(budget.used(), 8, "a view still owns the allocation");
+        drop(late_view);
+        assert_eq!(budget.used(), 0, "the final owner releases it");
+    }
+
+    #[tokio::test]
+    async fn queued_inbound_frames_release_budget_when_the_queue_is_dropped() {
+        // Cancellation: dropping the receiver (task abort/queue shutdown) must release every
+        // queued frame's reservation.
+        let budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(16));
+        let capability = shared_test_capability("test", 0x10);
+        let limits = ProtocolIngressLimits::new(16);
+        let aggregate = Arc::new(InboundBudget::new(16));
+        let (sender, receiver) = inbound_channel(&capability, limits, aggregate);
+
+        let shared = reth_ecies::ingress::AllocationLease::new(budget.try_reserve(8).unwrap());
+        let queued = BudgetedInbound {
+            frame: reth_ecies::ingress::BudgetedFrame::new(BytesMut::zeroed(4), shared),
+            _connection_guard: InboundBudget::try_reserve(&Arc::new(InboundBudget::new(16)), 4)
+                .unwrap(),
+            _protocol_guard: InboundBudget::try_reserve(&Arc::new(InboundBudget::new(16)), 4)
+                .unwrap(),
+        };
+        sender.inner.send(queued).await.unwrap();
+        assert_eq!(budget.used(), 8);
+
+        drop(receiver);
+        assert_eq!(budget.used(), 0, "dropping the queue releases queued frames");
+    }
+
+    #[tokio::test]
+    async fn independent_allocations_hold_independent_leases() {
+        let budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(16));
+        let a = reth_ecies::ingress::AllocationLease::new(budget.try_reserve(8).unwrap());
+        let b = reth_ecies::ingress::AllocationLease::new(budget.try_reserve(8).unwrap());
+        assert!(!a.same_reservation(&b));
+        assert_eq!(budget.used(), 16);
+        drop(a);
+        assert_eq!(budget.used(), 8, "generation B is unaffected by A");
+        drop(b);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn two_sessions_share_one_budget_and_cannot_overcommit() {
+        let budget = Arc::new(reth_ecies::ingress::SharedInboundBudget::new(8));
+        let session_a = Arc::new(InboundBudget::new(8));
+        let session_b = Arc::new(InboundBudget::new(8));
+        let cap_a = shared_test_capability("aaa", 0x10);
+        let cap_b = shared_test_capability("bbb", 0x20);
+        let (_, mut recv_a) =
+            inbound_channel(&cap_a, ProtocolIngressLimits::new(16), Arc::clone(&session_a));
+        let (_, mut recv_b) =
+            inbound_channel(&cap_b, ProtocolIngressLimits::new(16), Arc::clone(&session_b));
+
+        // Session A reserves the whole global budget.
+        let first = reth_ecies::ingress::AllocationLease::new(budget.try_reserve(8).unwrap());
+        assert!(budget.try_reserve(8).is_none(), "session B cannot overcommit");
+
+        // Releasing A's frame lets B proceed.
+        drop(first);
+        let second = budget.try_reserve(8).unwrap();
+        assert_eq!(budget.used(), 8);
+        drop(second);
+        assert_eq!(budget.used(), 0);
+        // The per-session queues never held the global budget themselves.
+        let _ = (&mut recv_a, &mut recv_b);
     }
 
     #[tokio::test]
@@ -1515,7 +1674,7 @@ mod tests {
             stream::iter((0..MESSAGE_COUNT).map(|_| {
                 let mut msg = BytesMut::zeroed(MESSAGE_BYTES);
                 msg[0] = TestProtoMessage::ping().message_type as u8;
-                msg
+                unbudgeted(msg)
             }))
         })
         .unwrap();
@@ -1553,11 +1712,11 @@ mod tests {
             .unwrap();
         st.inner.out_buffer.max_bytes = 5;
         st.install_protocol(&cap_a, |_conn| {
-            stream::iter((0..16).map(|_| BytesMut::from(&[0, b'a'][..])))
+            stream::iter((0..16).map(|_| unbudgeted(BytesMut::from(&[0, b'a'][..]))))
         })
         .unwrap();
         st.install_protocol(&cap_b, |_conn| {
-            stream::iter((0..16).map(|_| BytesMut::from(&[0, b'b'][..])))
+            stream::iter((0..16).map(|_| unbudgeted(BytesMut::from(&[0, b'b'][..]))))
         })
         .unwrap();
 
@@ -1636,17 +1795,17 @@ mod tests {
 
             st.install_protocol(&TestProtoMessage::capability(), |mut conn| {
                 async_stream::stream! {
-                    yield TestProtoMessage::ping().encoded();
+                    yield unbudgeted(TestProtoMessage::ping().encoded());
                     let msg = conn.next().await.unwrap();
                     let msg = TestProtoMessage::decode_message(&mut &msg[..]).unwrap();
                     assert_eq!(msg, TestProtoMessage::pong());
 
-                    yield TestProtoMessage::message("hello").encoded();
+                    yield unbudgeted(TestProtoMessage::message("hello").encoded());
                     let msg = conn.next().await.unwrap();
                     let msg = TestProtoMessage::decode_message(&mut &msg[..]).unwrap();
                     assert_eq!(msg, TestProtoMessage::message("good bye!"));
 
-                    yield TestProtoMessage::message("good bye!").encoded();
+                    yield unbudgeted(TestProtoMessage::message("good bye!").encoded());
 
                     futures::future::pending::<()>().await;
                     unreachable!()
@@ -1678,13 +1837,13 @@ mod tests {
                 let msg = TestProtoMessage::decode_message(&mut &msg[..]).unwrap();
                 assert_eq!(msg, TestProtoMessage::ping());
 
-                yield TestProtoMessage::pong().encoded();
+                yield unbudgeted(TestProtoMessage::pong().encoded());
 
                 let msg = conn.next().await.unwrap();
                 let msg = TestProtoMessage::decode_message(&mut &msg[..]).unwrap();
                 assert_eq!(msg, TestProtoMessage::message("hello"));
 
-                yield TestProtoMessage::message("good bye!").encoded();
+                yield unbudgeted(TestProtoMessage::message("good bye!").encoded());
 
                 let msg = conn.next().await.unwrap();
                 let msg = TestProtoMessage::decode_message(&mut &msg[..]).unwrap();

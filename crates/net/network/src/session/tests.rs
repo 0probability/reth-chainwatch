@@ -5,7 +5,7 @@ use crate::{
     error::SessionError,
     protocol::{ConnectionHandler, DynConnectionHandler},
 };
-use alloy_primitives::bytes::{Bytes, BytesMut};
+use alloy_primitives::bytes::Bytes;
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_eth_wire::{
@@ -35,7 +35,7 @@ struct ProtocolSpy {
 struct SeenPeers {
     connected: Vec<PeerId>,
     unsupported: Vec<PeerId>,
-    messages: Vec<BytesMut>,
+    messages: Vec<reth_ecies::ingress::BudgetedFrame>,
 }
 
 impl ProtocolSpy {
@@ -57,7 +57,7 @@ fn spy_protocol() -> Protocol {
 }
 
 impl ConnectionHandler for ProtocolSpy {
-    type Connection = BoxStream<'static, BytesMut>;
+    type Connection = BoxStream<'static, reth_ecies::ingress::BudgetedFrame>;
 
     fn protocol(&self) -> Protocol {
         spy_protocol()
@@ -182,6 +182,8 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
             status(),
             fork_filter(),
             handlers,
+            Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+            Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
         )
         .await
     });
@@ -239,6 +241,8 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
             status(),
             fork_filter(),
             handlers,
+            Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+            Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
         )
         .await
     });
@@ -281,6 +285,8 @@ async fn matching_identity_establishes_session() {
             status(),
             fork_filter(),
             handlers,
+            Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+            Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
         )
         .await
     });
@@ -321,7 +327,10 @@ async fn matching_identity_establishes_session() {
 
     tokio::time::timeout(Duration::from_secs(5), spy.message_received.notified()).await.unwrap();
     assert_eq!(spy.connected(), vec![remote_id]);
-    assert_eq!(spy.seen.lock().unwrap().messages, vec![BytesMut::from(&[0, 0x80][..])]);
+    assert_eq!(
+        spy.seen.lock().unwrap().messages.iter().map(|m| m.bytes().to_vec()).collect::<Vec<_>>(),
+        vec![vec![0, 0x80]]
+    );
     let _ = keep_alive_tx.send(());
     remote.await.unwrap();
     session.abort();
@@ -334,6 +343,7 @@ async fn extra_protocol_waits_for_status_handshake() {
     for (max_frame_bytes, frame_bytes, frame_count) in
         [(2, 2, 1), (1, 2, 1), (102_400, 102_400, 3), (2, 2, 65)]
     {
+        eprintln!("CASE {max_frame_bytes} {frame_bytes} {frame_count}");
         let (local_key, local_id) = new_peer();
         let (remote_key, remote_id) = new_peer();
 
@@ -364,6 +374,8 @@ async fn extra_protocol_waits_for_status_handshake() {
                 status(),
                 fork_filter(),
                 handlers,
+                Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+                Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
             )
             .await
         });
@@ -413,6 +425,7 @@ async fn extra_protocol_waits_for_status_handshake() {
             ));
         }
         if frame_count > 1 {
+            eprintln!("DEBUG error = {error:?}");
             assert!(matches!(
                 error,
                 EthStreamError::P2PStreamError(P2PStreamError::SubprotocolInboundBufferFull { .. })
@@ -448,6 +461,8 @@ fn session_manager_with(
         MAX_MESSAGE_SIZE,
         false,
         dial_authorizer,
+        Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+        Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
         false,
     )
 }
@@ -548,6 +563,8 @@ async fn cancellation_interrupts_stalled_ecies() {
         fork_filter(),
         RlpxSubProtocolHandlers::default(),
         None,
+        Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+        Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
     ));
     assert!(futures::poll!(auth.as_mut()).is_pending());
     disconnect_tx.send(()).unwrap();
@@ -748,6 +765,8 @@ async fn run_gate(
         status(),
         fork_filter(),
         RlpxSubProtocolHandlers::default(),
+        Arc::new(reth_ecies::ingress::SharedInboundBudget::new(1024 * 1024)),
+        Arc::new(reth_eth_wire::ingress::DecodeLimiter::new(4)),
     ));
     (listener, events_rx, disconnect_tx)
 }

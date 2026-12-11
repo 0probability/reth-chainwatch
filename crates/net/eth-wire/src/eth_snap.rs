@@ -78,6 +78,7 @@ where
         let eth_version = conn.shared_capabilities().eth_version()?;
         let snap_offset = eth_snap_layout(conn.shared_capabilities())?;
 
+        // The handshake keeps each frame (and its allocation lease) alive until it is read.
         let their_status =
             handshake.handshake(&mut conn, status, fork_filter, HANDSHAKE_TIMEOUT).await?;
 
@@ -203,6 +204,8 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        // The frame keeps its allocation lease (and reservation) for the whole poll, through
+        // decode; decoded messages own their data.
         let mut bytes = match ready!(this.conn.poll_next_unpin(cx)) {
             Some(Ok(bytes)) => bytes,
             Some(Err(err)) => return Poll::Ready(Some(Err(err.into()))),
@@ -217,9 +220,9 @@ where
         // above it are snap: rebased to snap-relative (`0x00..`) and validated by
         // `decode_versioned`, which rejects ids that are out of range or invalid for `snap/2`.
         let Some(snap_id) = id.checked_sub(this.snap_offset) else {
-            return Poll::Ready(Some(this.eth.decode_message(bytes).map(EthSnapMessage::Eth)))
+            return Poll::Ready(Some(this.eth.decode_message(&bytes).map(EthSnapMessage::Eth)))
         };
-        bytes[0] = snap_id;
+        bytes.set_byte(0, snap_id);
         if let Err(err) = this.take_pending_snap_response(&bytes) {
             return Poll::Ready(Some(Err(err.into())))
         }
@@ -339,6 +342,70 @@ fn mask_snap(bytes: &mut BytesMut, snap_offset: u8) -> Result<(), io::Error> {
     bytes[0] =
         id.checked_add(snap_offset).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     Ok(())
+}
+
+/// Adapts a raw-byte stream to the budgeted frame type, using an uncharged lease for callers
+/// (such as tests over plain transports) that have no global inbound budget.
+#[cfg(test)]
+pub(crate) struct UnbudgetedStream<S>(pub(crate) S);
+
+#[cfg(test)]
+impl<S, E> Stream for UnbudgetedStream<S>
+where
+    S: Stream<Item = Result<BytesMut, E>> + Unpin,
+{
+    type Item = Result<reth_ecies::ingress::BudgetedFrame, E>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        Poll::Ready(ready!(this.0.poll_next_unpin(cx)).map(|res| {
+            res.map(|bytes| {
+                reth_ecies::ingress::BudgetedFrame::new(
+                    bytes,
+                    reth_ecies::ingress::AllocationLease::uncharged(),
+                )
+            })
+        }))
+    }
+}
+
+#[cfg(test)]
+impl<S> Sink<Bytes> for UnbudgetedStream<S>
+where
+    S: Sink<Bytes> + Unpin,
+{
+    type Error = S::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().0.poll_ready_unpin(cx)
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: Bytes) -> Result<(), Self::Error> {
+        self.get_mut().0.start_send_unpin(item)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().0.poll_flush_unpin(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.get_mut().0.poll_close_unpin(cx)
+    }
+}
+
+#[cfg(test)]
+impl<S> crate::CanDisconnect<Bytes> for UnbudgetedStream<S>
+where
+    S: crate::CanDisconnect<Bytes> + Unpin,
+{
+    fn disconnect(
+        &mut self,
+        reason: reth_eth_wire_types::DisconnectReason,
+    ) -> Pin<
+        Box<dyn std::future::Future<Output = Result<(), <S as Sink<Bytes>>::Error>> + Send + '_>,
+    > {
+        self.0.disconnect(reason)
+    }
 }
 
 #[cfg(test)]

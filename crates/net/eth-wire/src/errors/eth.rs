@@ -81,6 +81,15 @@ pub enum EthStreamError {
 // === impl EthStreamError ===
 
 impl EthStreamError {
+    /// Returns a log-safe view that never prints a peer endpoint.
+    ///
+    /// `P2PStreamError::Io` wraps OS errors whose text may embed an address; logging it with
+    /// `%err` would leak the endpoint. This keeps the error variant name and, for IO, only the
+    /// error kind.
+    pub const fn redacted(&self) -> RedactedError<'_> {
+        RedactedError(self)
+    }
+
     /// Returns the [`DisconnectReason`] if the error is a disconnect message
     pub const fn as_disconnected(&self) -> Option<DisconnectReason> {
         if let Self::P2PStreamError(err) = self {
@@ -176,4 +185,51 @@ pub enum EthHandshakeError {
     #[error("blockhash is zero")]
     /// Blockhash is zero.
     BlockhashZero,
+}
+
+/// Log-safe wrapper produced by [`EthStreamError::redacted`].
+#[derive(Clone, Copy)]
+pub struct RedactedError<'a>(&'a EthStreamError);
+
+impl std::fmt::Display for RedactedError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            EthStreamError::P2PStreamError(P2PStreamError::Io(err)) => {
+                write!(f, "P2PStreamError::Io({})", err.kind())
+            }
+            other => std::fmt::Display::fmt(other, f),
+        }
+    }
+}
+
+impl std::fmt::Debug for RedactedError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn io_error_endpoint_is_redacted_from_log_view() {
+        let io = io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "peer 203.0.113.7:30303 reset; enode enode://abcd@[2001:db8::1]:30303",
+        );
+        let err = EthStreamError::P2PStreamError(P2PStreamError::Io(io));
+        let shown = err.redacted().to_string();
+        for leaked in ["203.0.113.7", "2001:db8::1", ":30303", "enode"] {
+            assert!(!shown.contains(leaked), "leaked {leaked}: {shown}");
+        }
+        assert!(shown.contains("ConnectionReset") || shown.contains("connection reset"));
+        assert_eq!(format!("{:?}", err.redacted()), shown);
+    }
+
+    #[test]
+    fn non_io_errors_keep_their_message() {
+        let err = EthStreamError::MessageTooBig(10);
+        assert!(err.redacted().to_string().contains("exceeds max length"));
+    }
 }

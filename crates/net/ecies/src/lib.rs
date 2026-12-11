@@ -9,12 +9,18 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod algorithm;
+
+// The stream no longer names `pin_project` directly, but the dependency is retained.
+use pin_project as _;
 pub mod mac;
 pub mod stream;
 pub mod util;
 
 mod error;
 pub use error::{ECIESError, ECIESErrorImpl};
+
+/// Global inbound byte accounting shared by every peer connection.
+pub mod ingress;
 
 pub mod codec;
 

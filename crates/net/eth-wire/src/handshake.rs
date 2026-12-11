@@ -5,7 +5,7 @@ use crate::{
     CanDisconnect,
 };
 use alloy_primitives::hex;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{Sink, SinkExt, Stream};
 use reth_eth_wire_types::{
     DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage, StatusMessage,
@@ -32,7 +32,7 @@ pub trait EthRlpxHandshake: Debug + Send + Sync + 'static {
 
 /// An unauthenticated stream that can send and receive messages.
 pub trait UnauthEth:
-    Stream<Item = Result<BytesMut, P2PStreamError>>
+    Stream<Item = Result<reth_ecies::ingress::BudgetedFrame, P2PStreamError>>
     + Sink<Bytes, Error = P2PStreamError>
     + CanDisconnect<Bytes>
     + Send
@@ -40,7 +40,7 @@ pub trait UnauthEth:
 }
 
 impl<T> UnauthEth for T where
-    T: Stream<Item = Result<BytesMut, P2PStreamError>>
+    T: Stream<Item = Result<reth_ecies::ingress::BudgetedFrame, P2PStreamError>>
         + Sink<Bytes, Error = P2PStreamError>
         + CanDisconnect<Bytes>
         + Send
@@ -76,7 +76,7 @@ pub struct EthereumEthHandshake<'a, S: ?Sized>(pub &'a mut S);
 
 impl<S, E> EthereumEthHandshake<'_, S>
 where
-    S: ?Sized + Stream<Item = Result<BytesMut, E>> + CanDisconnect<Bytes> + Send,
+    S: ?Sized + Stream<Item = Result<reth_ecies::ingress::BudgetedFrame, E>> + CanDisconnect<Bytes> + Send,
     EthStreamError: From<E> + From<<S as Sink<Bytes>>::Error>,
 {
     /// Performs the `eth` rlpx protocol handshake using the given input stream.
@@ -107,6 +107,7 @@ where
             }
         };
 
+        let their_msg = their_msg.as_ref();
         if their_msg.len() > MAX_MESSAGE_SIZE {
             unauth.disconnect(DisconnectReason::ProtocolBreach).await?;
             return Err(EthStreamError::MessageTooBig(their_msg.len()));
@@ -115,14 +116,14 @@ where
         let version = status.version();
         let their_status_message = match ProtocolMessage::<EthNetworkPrimitives>::decode_status(
             version,
-            &mut their_msg.as_ref(),
+            &mut &their_msg[..],
         ) {
             Ok(status) => status,
             Err(err) => {
                 debug!(
                     %err,
                     len = their_msg.len(),
-                    msg = %hex::encode(log_prefix(&their_msg)),
+                    msg = %hex::encode(log_prefix(their_msg)),
                     "decode error in eth handshake"
                 );
                 unauth.disconnect(DisconnectReason::ProtocolBreach).await?;

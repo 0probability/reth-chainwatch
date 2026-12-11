@@ -167,7 +167,7 @@ impl PeersManager {
             match trusted_peer.resolve_blocking() {
                 Ok(NodeRecord { address, tcp_port, udp_port, id }) => {
                     if !ip_filter.is_allowed(&address) {
-                        trace!(target: "net::peers", ?id, ?address, "Skipping trusted peer address not in allowed ranges");
+                        trace!(target: "net::peers", ?id, "Skipping trusted peer address not in allowed ranges");
                         continue
                     }
                     peers.entry(id).or_insert_with(|| {
@@ -193,7 +193,7 @@ impl PeersManager {
                 trusted_peer_ids.insert(id);
             }
             if !ip_filter.is_allowed(&address) {
-                trace!(target: "net::peers", ?id, ?address, "Skipping persisted peer from IP not in allowed ranges");
+                trace!(target: "net::peers", ?id, "Skipping persisted peer from IP not in allowed ranges");
                 continue
             }
             peers.entry(id).or_insert_with(|| {
@@ -209,7 +209,7 @@ impl PeersManager {
 
         for NodeRecord { address, tcp_port, udp_port, id } in basic_nodes {
             if !ip_filter.is_allowed(&address) {
-                trace!(target: "net::peers", ?id, ?address, "Skipping basic peer from IP not in allowed ranges");
+                trace!(target: "net::peers", ?id, "Skipping basic peer from IP not in allowed ranges");
                 continue
             }
             peers.entry(id).or_insert_with(|| {
@@ -373,7 +373,7 @@ impl PeersManager {
     ) -> Result<(), InboundConnectionError> {
         // Check if the IP is in the allowed ranges (netrestrict)
         if !self.ip_filter.is_allowed(&addr) {
-            trace!(target: "net", ?addr, "Rejecting connection from IP not in allowed ranges");
+            trace!(target: "net", "Rejecting connection from IP not in allowed ranges");
             return Err(InboundConnectionError::IpBanned)
         }
 
@@ -856,10 +856,10 @@ impl PeersManager {
         err: impl SessionError,
         reputation_change: ReputationChangeKind,
     ) {
-        trace!(target: "net::peers", ?remote_addr, ?peer_id, %err, "handling failed connection");
+        trace!(target: "net::peers", endpoint=%crate::privacy::RedactedEndpoint::new(*remote_addr), ?peer_id, %err, "handling failed connection");
 
         if err.is_fatal_protocol_error() {
-            trace!(target: "net::peers", ?remote_addr, ?peer_id, %err, "fatal connection error");
+            trace!(target: "net::peers", endpoint=%crate::privacy::RedactedEndpoint::new(*remote_addr), ?peer_id, %err, "fatal connection error");
             // remove the peer to which we can't establish a connection due to protocol related
             // issues.
             if let Entry::Occupied(mut entry) = self.peers.entry(*peer_id) {
@@ -1017,7 +1017,7 @@ impl PeersManager {
 
         // Check if the IP is in the allowed ranges (netrestrict)
         if !self.ip_filter.is_allowed(&ip_addr) {
-            trace!(target: "net", ?peer_id, ?ip_addr, "Skipping peer from IP not in allowed ranges");
+            trace!(target: "net", ?peer_id, "Skipping peer from IP not in allowed ranges");
             return
         }
 
@@ -1043,7 +1043,7 @@ impl PeersManager {
                 }
             }
             Entry::Vacant(entry) => {
-                trace!(target: "net::peers", ?peer_id, addr=?addr.tcp(), "discovered new node");
+                trace!(target: "net::peers", ?peer_id, "discovered new node");
                 let kind = kind.unwrap_or_else(|| {
                     if self.trusted_peer_ids.contains(&peer_id) {
                         PeerKind::Trusted
@@ -1197,7 +1197,7 @@ impl PeersManager {
 
         // Check if the IP is in the allowed ranges (netrestrict)
         if !self.ip_filter.is_allowed(&ip_addr) {
-            trace!(target: "net", ?peer_id, ?ip_addr, "Skipping outbound connection to IP not in allowed ranges");
+            trace!(target: "net", ?peer_id, "Skipping outbound connection to IP not in allowed ranges");
             return
         }
 
@@ -1224,7 +1224,7 @@ impl PeersManager {
                 }
             }
             Entry::Vacant(entry) => {
-                trace!(target: "net::peers", ?peer_id, addr=?addr.tcp(), "connects new node");
+                trace!(target: "net::peers", ?peer_id, "connects new node");
                 let mut peer = Peer::with_kind(addr, kind);
                 peer.state = PeerConnectionState::PendingOut;
                 peer.fork_id = fork_id.map(Box::new);
@@ -1388,7 +1388,7 @@ impl PeersManager {
                 let Some(permit) = self.issue_dial_permit(peer_id, remote_addr) else { break };
 
                 let Some(peer) = self.peers.get_mut(&peer_id) else { break };
-                trace!(target: "net::peers", ?peer_id, addr=?peer.addr, "schedule outbound connection");
+                trace!(target: "net::peers", ?peer_id, "schedule outbound connection");
 
                 peer.state = PeerConnectionState::PendingOut;
                 PeerAction::Connect { peer_id, remote_addr, permit: Box::new(permit) }
@@ -1407,7 +1407,7 @@ impl PeersManager {
         }
 
         if !self.ip_filter.is_allowed(&new_record.address) {
-            trace!(target: "net::peers", ?peer_id, address=?new_record.address, "Ignoring resolved trusted peer address not in allowed ranges");
+            trace!(target: "net::peers", ?peer_id, "Ignoring resolved trusted peer address not in allowed ranges");
             return
         }
 
@@ -1427,10 +1427,10 @@ impl PeersManager {
             }
             if peer.addr != new_addr {
                 peer.addr = new_addr;
-                trace!(target: "net::peers", ?peer_id, addr=?peer.addr, "Updated resolved trusted peer address");
+                trace!(target: "net::peers", ?peer_id, "Updated resolved trusted peer address");
             }
         } else {
-            trace!(target: "net::peers", ?peer_id, ?new_addr, "Adding trusted peer after first successful resolution");
+            trace!(target: "net::peers", ?peer_id, "Adding trusted peer after first successful resolution");
             self.add_peer_kind(peer_id, Some(PeerKind::Trusted), new_addr, None);
         }
     }
