@@ -96,7 +96,7 @@ impl<T> ExecutionOutcome<T> {
     pub fn new_init(
         state_init: BundleStateInit,
         revert_init: RevertsInit,
-        contracts_init: impl IntoIterator<Item = (B256, Bytecode)>,
+        contracts_init: impl IntoIterator<Item = (B256, evm2::bytecode::Bytecode)>,
         receipts: Vec<Vec<T>>,
         first_block: BlockNumber,
         requests: Vec<Requests>,
@@ -110,8 +110,8 @@ impl<T> ExecutionOutcome<T> {
             state_init.into_iter().map(|(address, (original, present, storage))| {
                 (
                     address,
-                    original.map(Into::into),
-                    present.map(Into::into),
+                    original.map(reth_trie_common::account_to_evm_info),
+                    present.map(reth_trie_common::account_to_evm_info),
                     storage.into_iter().map(|(k, s)| (k.into(), s)).collect(),
                 )
             }),
@@ -120,12 +120,12 @@ impl<T> ExecutionOutcome<T> {
                 reverts.into_iter().map(|(address, (original, storage))| {
                     (
                         address,
-                        original.map(|i| i.map(Into::into)),
+                        original.map(|i| i.map(reth_trie_common::account_to_evm_info)),
                         storage.into_iter().map(|entry| (entry.key.into(), entry.value)),
                     )
                 })
             }),
-            contracts_init.into_iter().map(|(code_hash, bytecode)| (code_hash, bytecode.0)),
+            contracts_init,
         );
 
         Self { bundle, receipts, first_block, requests }
@@ -187,7 +187,9 @@ impl<T> ExecutionOutcome<T> {
 
     /// Get account if account is known.
     pub fn account(&self, address: &Address) -> Option<Option<Account>> {
-        self.bundle.account(address).map(|a| a.info.as_ref().map(Into::into))
+        self.bundle
+            .account(address)
+            .map(|a| a.info.as_ref().map(reth_trie_common::account_from_evm_info))
     }
 
     /// Returns the state [`BundleAccount`] for the given account.
@@ -204,7 +206,7 @@ impl<T> ExecutionOutcome<T> {
 
     /// Return bytecode if known.
     pub fn bytecode(&self, code_hash: &B256) -> Option<Bytecode> {
-        self.bundle.bytecode(code_hash).map(Bytecode)
+        self.bundle.bytecode(code_hash).map(reth_trie_common::bytecode_from_evm)
     }
 
     /// Returns [`HashedPostState`] for this execution outcome.

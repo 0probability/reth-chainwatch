@@ -11,7 +11,7 @@ use alloy_primitives::{
     Address, B256, U256,
 };
 use itertools::Itertools;
-use reth_primitives_traits::Account;
+use reth_primitives_traits::{Account, Bytecode};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::{FromParallelIterator, IntoParallelIterator, ParallelIterator};
@@ -25,6 +25,56 @@ pub struct HashedPostState {
     pub accounts: B256Map<Option<Account>>,
     /// Mapping of hashed address to hashed storage.
     pub storages: B256Map<HashedStorage>,
+}
+
+/// Converts an `evm2` account into the primitive [`Account`] without losing fields.
+///
+/// `evm2::evm::AccountInfo` and `revm_state::AccountInfo` are distinct types, and
+/// `reth-primitives-traits` only implements the conversion for the latter. This boundary
+/// conversion copies every persisted field and moves the chain-specific extension payload
+/// (both are `triomphe::ThinArc<(), u8>`) without reallocating it.
+pub fn account_from_evm_info(info: &evm2::evm::AccountInfo) -> Account {
+    Account {
+        nonce: info.nonce,
+        balance: info.balance,
+        bytecode_hash: (!info.is_empty_code_hash()).then_some(info.code_hash),
+        #[cfg(feature = "account-ext")]
+        extension: alloy_trie::AccountExtension::from_shared(info.extension.clone().into_shared()),
+    }
+}
+
+/// Converts a primitive [`Account`] into an `evm2` [`AccountInfo`].
+///
+/// It is the exact inverse of [`account_from_evm_info`]: the code hash is restored from the
+/// optional bytecode hash (empty hash when absent) and the extension payload is shared, not
+/// copied. `code` is left empty because it is a cache keyed by `code_hash`.
+pub fn account_to_evm_info(account: Account) -> evm2::evm::AccountInfo {
+    evm2::evm::AccountInfo {
+        balance: account.balance,
+        nonce: account.nonce,
+        code_hash: account.bytecode_hash.unwrap_or(alloy_consensus::constants::KECCAK_EMPTY),
+        #[cfg(feature = "account-ext")]
+        extension: evm2::evm::AccountExtension::from_shared(account.extension.into_shared()),
+        ..Default::default()
+    }
+}
+
+/// Converts an `evm2` bytecode into the primitive [`Bytecode`].
+///
+/// Both pinned versions model exactly two kinds (legacy analyzed and EIP-7702), and the original
+/// bytes are authoritative for both, so rebuilding from them preserves every supported form,
+/// including `0xEF`-prefixed legacy code (neither version has EOF code objects).
+pub fn bytecode_from_evm(code: evm2::bytecode::Bytecode) -> Bytecode {
+    Bytecode::new_raw(code.original_bytes())
+}
+
+/// Converts a primitive [`Bytecode`] into its `evm2` equivalent.
+///
+/// `from_stored` classifies a valid delegation designator as EIP-7702 and keeps anything else as
+/// legacy, including malformed magic-prefixed bytes that may predate EIP-3541. `new_raw` would
+/// panic on those, so it is not used here.
+pub fn bytecode_to_evm(code: Bytecode) -> evm2::bytecode::Bytecode {
+    evm2::bytecode::Bytecode::from_stored(code.0.original_bytes())
 }
 
 impl HashedPostState {
@@ -47,7 +97,7 @@ impl HashedPostState {
             .into_iter()
             .map(|(address, account)| {
                 let hashed_address = KH::hash_key(address);
-                let hashed_account = account.info.as_ref().map(Into::into);
+                let hashed_account = account.info.as_ref().map(account_from_evm_info);
                 let hashed_storage = HashedStorage::from_iter(
                     account
                         .storage
@@ -843,6 +893,91 @@ mod tests {
 
     fn changed_storage(original: U256, present: U256) -> StorageWithOriginalValues {
         core::iter::once((U256::ONE, StorageSlot::new_changed(original, present))).collect()
+    }
+
+    #[test]
+    fn account_from_evm_info_preserves_every_field() {
+        use evm2::evm::AccountInfo;
+
+        let info = AccountInfo {
+            balance: U256::from(123),
+            nonce: 42,
+            code_hash: B256::repeat_byte(0x22),
+            ..Default::default()
+        };
+        let account = account_from_evm_info(&info);
+        assert_eq!(account.nonce, 42);
+        assert_eq!(account.balance, U256::from(123));
+        // A non-empty code hash is carried through.
+        assert_eq!(account.bytecode_hash, Some(B256::repeat_byte(0x22)));
+
+        // The default account has the canonical empty code hash, which maps to `None`.
+        let empty = account_from_evm_info(&AccountInfo::default());
+        assert_eq!(empty.nonce, 0);
+        assert_eq!(empty.balance, U256::ZERO);
+        assert_eq!(empty.bytecode_hash, None);
+        #[cfg(feature = "account-ext")]
+        assert!(empty.extension.as_ref().is_empty());
+    }
+
+    #[cfg(feature = "account-ext")]
+    #[test]
+    fn account_from_evm_info_moves_the_extension_payload() {
+        use evm2::evm::AccountInfo;
+
+        let mut info = AccountInfo::default();
+        info.extension = evm2::evm::AccountExtension::copy_from_slice(&[7, 8, 9]);
+        let account = account_from_evm_info(&info);
+        assert_eq!(account.extension.as_ref(), &[7, 8, 9]);
+    }
+
+    /// Every representation both pinned bytecode families support, with its expected
+    /// classification after a round trip.
+    fn bytecode_fixtures() -> Vec<(&'static str, Bytes, bool)> {
+        vec![
+            ("empty", Bytes::new(), false),
+            ("legacy", Bytes::from_static(&[0x60, 0x01, 0x60, 0x02, 0x01]), false),
+            // `0xEF` bytes are not an EOF code object in either pinned version: they stay legacy.
+            ("ef-prefixed-legacy", Bytes::from_static(&[0xEF, 0x00, 0x01, 0x02]), false),
+            (
+                "eip7702",
+                Bytes::from_static(&[0xEF, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11, 0x22, 0x33, 0x44]),
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn bytecode_conversion_round_trips_every_supported_form() {
+        use super::{bytecode_from_evm, bytecode_to_evm};
+        for (name, raw, is_eip7702) in bytecode_fixtures() {
+            // `new_raw` classifies a valid delegation designator as EIP-7702 and everything
+            // else as legacy, exactly like the primitive wrapper's constructor.
+            let evm = evm2::bytecode::Bytecode::new_raw(raw.clone());
+            let evm_hash = evm.hash_slow();
+            assert_eq!(evm.is_eip7702(), is_eip7702, "{name}: evm2 classification");
+            assert_eq!(evm.original_bytes(), raw, "{name}: evm2 keeps the original bytes");
+
+            // evm2 -> primitive
+            let primitive = bytecode_from_evm(evm);
+            assert_eq!(primitive.original_bytes(), raw, "{name}: primitive bytes");
+            assert_eq!(primitive.0.is_eip7702(), is_eip7702, "{name}: primitive classification");
+            assert_eq!(primitive.0.hash_slow(), alloy_primitives::keccak256(&raw), "{name}: hash");
+
+            // primitive -> evm2, back to the start
+            let back = bytecode_to_evm(primitive);
+            assert_eq!(back.original_bytes(), raw, "{name}: round-trip bytes");
+            assert_eq!(back.hash_slow(), evm_hash, "{name}: round-trip hash");
+            assert_eq!(back.is_eip7702(), is_eip7702, "{name}: round-trip classification");
+        }
+    }
+
+    #[test]
+    fn invalid_eip7702_is_rejected_by_raw_construction() {
+        // A bad version byte is not a valid delegation designator.
+        let raw = Bytes::from_static(&[0xEF, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11, 0x22, 0x33, 0x44]);
+        assert!(evm2::bytecode::Bytecode::new_raw_checked(raw.clone()).is_err());
+        assert!(Bytecode::new_raw_checked(raw).is_err());
     }
 
     #[test]

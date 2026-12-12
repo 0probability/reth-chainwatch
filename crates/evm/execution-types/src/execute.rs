@@ -41,12 +41,14 @@ impl<T> BlockExecutionOutput<T> {
 
     /// Return bytecode if known.
     pub fn bytecode(&self, code_hash: &B256) -> Option<Bytecode> {
-        self.state.bytecode(code_hash).map(Bytecode)
+        self.state.bytecode(code_hash).map(reth_trie_common::bytecode_from_evm)
     }
 
     /// Get account if account is known.
     pub fn account(&self, address: &Address) -> Option<Option<Account>> {
-        self.state.account(address).map(|a| a.info.as_ref().map(Into::into))
+        self.state
+            .account(address)
+            .map(|a| a.info.as_ref().map(reth_trie_common::account_from_evm_info))
     }
 
     /// Returns the state [`BundleAccount`] for the given address.

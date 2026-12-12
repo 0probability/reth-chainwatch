@@ -64,11 +64,15 @@ where
     type Error = ProviderError;
 
     fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
-        Ok(self.0.basic_account(address)?.map(Into::into))
+        Ok(self.0.basic_account(address)?.map(reth_trie_common::account_to_evm_info))
     }
 
     fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, Self::Error> {
-        Ok(self.0.bytecode_by_hash(code_hash)?.map(|code| code.0).unwrap_or_default())
+        Ok(self
+            .0
+            .bytecode_by_hash(code_hash)?
+            .map(reth_trie_common::bytecode_to_evm)
+            .unwrap_or_default())
     }
 
     fn get_storage(&mut self, address: &Address, key: &Word) -> Result<Word, Self::Error> {

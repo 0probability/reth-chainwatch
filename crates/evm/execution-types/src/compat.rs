@@ -1,7 +1,6 @@
 //! State conversion at the evm2 execution boundary.
 
 use alloy_primitives::{keccak256, B256};
-use reth_primitives_traits::Account;
 use reth_trie_common::{HashedPostState, HashedStorage};
 
 pub use evm2::block::{AccountUpdate, BlockState, BundleSource, StateUpdate, TransactionChanges};
@@ -19,7 +18,9 @@ pub fn state_update_to_hashed_post_state(update: &StateUpdate) -> HashedPostStat
         if destroyed {
             hashed_state.accounts.insert(hashed_address, None);
         } else if !unchanged {
-            hashed_state.accounts.insert(hashed_address, Some(Account::from(&info)));
+            hashed_state
+                .accounts
+                .insert(hashed_address, Some(reth_trie_common::account_from_evm_info(&info)));
         }
         if !destroyed && !account.storage.is_empty() {
             hashed_state.storages.insert(
